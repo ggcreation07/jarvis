@@ -66,6 +66,8 @@ interface AccessibilityInteractionBridge {
     suspend fun clickElement(query: UiElementQuery): ClickUiElementResult
     suspend fun inspectForTypeText(query: UiElementQuery, textToEnter: String): TypeTextPrecheckOutcome
     suspend fun typeText(query: UiElementQuery, textToEnter: String): TypeTextResult
+    suspend fun typeTextWithOptions(query: UiElementQuery, textToEnter: String, submit: Boolean): TypeTextResult =
+        typeText(query, textToEnter)
     suspend fun scrollContainer(query: UiElementQuery, direction: String): ScrollUiResult
 }
 
@@ -101,8 +103,19 @@ class ToolExecutor(
 
         override fun performAction(action: String): Boolean? {
             val service = JarvisAccessibilityService.instance
-            if (service == null || !JarvisAccessibilityService.isConnected) return false
+            if (service == null || !JarvisAccessibilityService.isConnectedNow()) return false
             return service.performNavigationAction(action)
+        }
+    }
+
+    private fun disconnectedAccessibilityMessage(): String {
+        val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
+        val lastErr = JarvisAccessibilityService.lastConnectionError.value
+        return if (enabled) {
+            val detail = if (!lastErr.isNullOrBlank()) " ($lastErr)" else ""
+            "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected$detail. Reconnect JARVIS Phone Control in Accessibility Settings."
+        } else {
+            "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
         }
     }
 
@@ -187,18 +200,18 @@ class ToolExecutor(
             return res
         }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
             conversationContextManager.onAccessibilityDisconnected()
             val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
             return if (enabled) {
                 ScreenReadResult.Error(
                     code = ScreenReadErrorCode.SERVICE_ENABLED_BUT_DISCONNECTED,
-                    message = "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
+                    message = disconnectedAccessibilityMessage()
                 )
             } else {
                 ScreenReadResult.Error(
                     code = ScreenReadErrorCode.SERVICE_NOT_CONNECTED,
-                    message = "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
+                    message = disconnectedAccessibilityMessage()
                 )
             }
         }
@@ -249,15 +262,9 @@ class ToolExecutor(
             return found
         }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
             conversationContextManager.onAccessibilityDisconnected()
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
-            } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
-            }
-            return FindUiElementsResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
+            return FindUiElementsResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
         }
         val found = service.findUiElements(query)
         if (found.status == ScreenInteractionStatus.SERVICE_DISCONNECTED) {
@@ -271,14 +278,8 @@ class ToolExecutor(
     private suspend fun inspectClickCandidateRaw(query: UiElementQuery): ClickPrecheckOutcome {
         interactionBridge?.let { return it.inspectForClick(query) }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
-            } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
-            }
-            return ClickPrecheckOutcome.Failed(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
+            return ClickPrecheckOutcome.Failed(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
         }
         return service.inspectClickCandidate(query)
     }
@@ -286,14 +287,8 @@ class ToolExecutor(
     private suspend fun clickUiElementRaw(query: UiElementQuery): ClickUiElementResult {
         interactionBridge?.let { return it.clickElement(query) }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
-            } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
-            }
-            return ClickUiElementResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
+            return ClickUiElementResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
         }
         return service.clickUiElement(query)
     }
@@ -304,44 +299,36 @@ class ToolExecutor(
     ): TypeTextPrecheckOutcome {
         interactionBridge?.let { return it.inspectForTypeText(query, textToEnter) }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
-            } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
-            }
-            return TypeTextPrecheckOutcome.Failed(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
+            return TypeTextPrecheckOutcome.Failed(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
         }
         return service.inspectTypeTextCandidate(query, textToEnter)
     }
 
-    private suspend fun typeTextRaw(query: UiElementQuery, textToEnter: String): TypeTextResult {
-        interactionBridge?.let { return it.typeText(query, textToEnter) }
-        val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
+    internal suspend fun typeTextRaw(
+        query: UiElementQuery,
+        textToEnter: String,
+        submit: Boolean = false
+    ): TypeTextResult {
+        interactionBridge?.let {
+            return if (submit) {
+                it.typeTextWithOptions(query, textToEnter, submit = true)
             } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
+                it.typeText(query, textToEnter)
             }
-            return TypeTextResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
         }
-        return service.typeTextInUiElement(query, textToEnter)
+        val service = JarvisAccessibilityService.instance
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
+            return TypeTextResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
+        }
+        return service.typeTextInUiElement(query, textToEnter, submit = submit)
     }
 
     private suspend fun scrollContainerRaw(query: UiElementQuery, direction: String): ScrollUiResult {
         interactionBridge?.let { return it.scrollContainer(query, direction) }
         val service = JarvisAccessibilityService.instance
-        if (service == null || !JarvisAccessibilityService.isConnected) {
-            val enabled = appContext?.let { JarvisAccessibilityService.isEnabled(it) } ?: false
-            val msg = if (enabled) {
-                "Accessibility Phone Control is enabled in Android Settings, but the service is disconnected. Reconnect JARVIS Phone Control in Accessibility Settings."
-            } else {
-                "Accessibility Phone Control isn't connected yet. Enable JARVIS Phone Control in Android Accessibility Settings."
-            }
-            return ScrollUiResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, msg)
+        if (service == null || !JarvisAccessibilityService.isConnectedNow()) {
+            return ScrollUiResult(ScreenInteractionStatus.SERVICE_DISCONNECTED, disconnectedAccessibilityMessage())
         }
         return service.scrollUiContainer(query, direction)
     }
@@ -646,7 +633,7 @@ class ToolExecutor(
                     authorizedGrant.binding == binding &&
                     now <= authorizedGrant.expiresAtMs
                 if (grantValid) {
-                    authorizedGrant!!.consumed = true
+                    authorizedGrant.consumed = true
                     pendingConfirmation = null
                 } else {
                     val id = "confirm_${nextConfirmationSeq++}"
@@ -1191,7 +1178,18 @@ class ToolExecutor(
                     expectedFingerprint = boundFingerprint
                 )
                 val textToEnter = rawStrArg(effectiveArgs, "text")
-                val typed = typeTextRaw(query, textToEnter)
+                val requestedSubmit = (effectiveArgs["submit"] as? JsonPrimitive)?.booleanOrNull
+                    ?: strArg(effectiveArgs, "submit").equals("true", ignoreCase = true)
+                val isSensitiveTarget = strArg(effectiveArgs, "_requires_confirmation").equals("true", ignoreCase = true) ||
+                    com.jarvis.app.platform.SensitiveUiActionPolicy.isSensitiveInputText(
+                        query.hint,
+                        query.contentDescription,
+                        query.viewId,
+                        query.text,
+                        packageName = boundPkg
+                    )
+                val safeSubmit = requestedSubmit && !isSensitiveTarget
+                val typed = typeTextRaw(query, textToEnter, submit = safeSubmit)
                 val isOk = typed.status == ScreenInteractionStatus.SUCCESS && typed.verified
                 ToolCallExecutionResult(
                     toolName = "type_text",
@@ -1205,6 +1203,7 @@ class ToolExecutor(
                         if (typed.packageName.isNotBlank()) put("package_name", typed.packageName)
                         if (typed.fingerprint.isNotBlank()) put("fingerprint", typed.fingerprint)
                         put("verified", typed.verified)
+                        put("submitted", typed.submitted)
                     }
                 )
             }

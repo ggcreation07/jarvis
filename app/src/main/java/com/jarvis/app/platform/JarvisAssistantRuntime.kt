@@ -235,11 +235,17 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
     private val _accessibilityConnected = MutableStateFlow(JarvisAccessibilityService.isConnectedNow())
     val accessibilityConnected: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
 
+    private val _accessibilityLastError = MutableStateFlow<String?>(null)
+    val accessibilityLastError: StateFlow<String?> = _accessibilityLastError.asStateFlow()
+
     private val _notificationAccessEnabled = MutableStateFlow(false)
     val notificationAccessEnabled: StateFlow<Boolean> = _notificationAccessEnabled.asStateFlow()
 
     private val _notificationListenerConnected = MutableStateFlow(JarvisNotificationListener.isConnectedNow())
     val notificationListenerConnected: StateFlow<Boolean> = _notificationListenerConnected.asStateFlow()
+
+    private val _notificationLastError = MutableStateFlow<String?>(null)
+    val notificationLastError: StateFlow<String?> = _notificationLastError.asStateFlow()
 
     private val _qrResultBitmap = MutableStateFlow<Bitmap?>(null)
     val qrResultBitmap: StateFlow<Bitmap?> = _qrResultBitmap.asStateFlow()
@@ -313,22 +319,19 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 if (!activeConn) {
                     toolExecutor.conversationContextManager.onAccessibilityDisconnected()
                 }
-                _accessibilityEnabled.value = try {
-                    JarvisAccessibilityService.isEnabled(context)
-                } catch (_: Exception) {
-                    false
-                }
+                val diag = JarvisAccessibilityService.diagnoseState(context)
+                _accessibilityEnabled.value = diag.permissionEnabled
+                _accessibilityConnected.value = diag.serviceConnected
+                _accessibilityLastError.value = diag.lastConnectionError
                 capabilityRegistry.refresh(voiceController.isTtsReady())
             }
         }
         runtimeScope.launch {
-            JarvisNotificationListener.isConnectedState.collect { connected ->
-                _notificationListenerConnected.value = connected && JarvisNotificationListener.instance != null
-                _notificationAccessEnabled.value = try {
-                    JarvisNotificationListener.isEnabled(context)
-                } catch (_: Exception) {
-                    false
-                }
+            JarvisNotificationListener.isConnectedState.collect { _ ->
+                val diag = JarvisNotificationListener.diagnoseState(context)
+                _notificationListenerConnected.value = diag.serviceConnected
+                _notificationAccessEnabled.value = diag.permissionEnabled
+                _notificationLastError.value = diag.lastConnectionError
                 capabilityRegistry.refresh(voiceController.isTtsReady())
             }
         }
@@ -481,20 +484,50 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         _bannerMessage.value = msg
     }
 
-    fun refreshServiceStatus() {
-        _accessibilityEnabled.value = try {
-            JarvisAccessibilityService.isEnabled(context)
-        } catch (_: Exception) {
-            false
+    fun refreshServiceStatus(attemptSafeReconnect: Boolean = true) {
+        if (attemptSafeReconnect && !JarvisNotificationListener.isConnectedNow()) {
+            val notifEnabled = runCatching { JarvisNotificationListener.isEnabled(context) }.getOrDefault(false)
+            if (notifEnabled) {
+                JarvisNotificationListener.requestRebindIfEnabledAndDisconnected(context, force = false)
+            }
         }
-        _accessibilityConnected.value = JarvisAccessibilityService.isConnectedNow()
-        _notificationAccessEnabled.value = try {
-            JarvisNotificationListener.isEnabled(context)
-        } catch (_: Exception) {
-            false
-        }
-        _notificationListenerConnected.value = JarvisNotificationListener.isConnectedNow()
+        val a11yDiag = JarvisAccessibilityService.diagnoseState(context)
+        _accessibilityEnabled.value = a11yDiag.permissionEnabled
+        _accessibilityConnected.value = a11yDiag.serviceConnected
+        _accessibilityLastError.value = a11yDiag.lastConnectionError
+
+        val notifDiag = JarvisNotificationListener.diagnoseState(context)
+        _notificationAccessEnabled.value = notifDiag.permissionEnabled
+        _notificationListenerConnected.value = notifDiag.serviceConnected
+        _notificationLastError.value = notifDiag.lastConnectionError
+
         capabilityRegistry.refresh(voiceController.isTtsReady())
+    }
+
+    fun reconnectServices() {
+        val notifRebindRequested = JarvisNotificationListener.requestRebindIfEnabledAndDisconnected(
+            context = context,
+            force = true
+        )
+        refreshServiceStatus(attemptSafeReconnect = false)
+
+        val a11yOk = _accessibilityConnected.value
+        val a11yEnabled = _accessibilityEnabled.value
+        val notifOk = _notificationListenerConnected.value
+        val notifEnabled = _notificationAccessEnabled.value
+
+        _bannerMessage.value = when {
+            a11yOk && notifOk ->
+                "Accessibility Phone Control and Notification Reader are both connected."
+            notifRebindRequested && !notifOk ->
+                "Requested Android Notification Reader rebind. If it remains disconnected on MIUI or Android 9, enable Autostart and set Battery saver to No restrictions."
+            a11yEnabled && !a11yOk ->
+                "Accessibility permission is enabled, but Android has not bound the service. Disable Battery optimization/enable Autostart (MIUI/Android 9) and toggle JARVIS Phone Control off and back on."
+            !a11yEnabled && !notifEnabled ->
+                "Enable JARVIS in Accessibility Settings and Notification Access Settings to connect."
+            else ->
+                "Service statuses refreshed."
+        }
     }
 
     fun refreshDeviceCapabilities(): DeviceCapabilitiesSnapshot =
@@ -1753,6 +1786,18 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
 
     fun openDefaultAssistantSettings() {
         deviceController.openDefaultAssistantSettings()
+    }
+
+    fun openAppDetailsSettings() {
+        try {
+            val intent = android.content.Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            deviceController.openBatterySettings()
+        }
     }
 
     companion object {

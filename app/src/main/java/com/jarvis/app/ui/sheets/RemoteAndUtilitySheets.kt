@@ -333,6 +333,7 @@ fun DevicePowerSheet(
     val telemetry by viewModel.telemetryState.collectAsStateWithLifecycle()
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsStateWithLifecycle()
     val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
+    val accessibilityLastError by viewModel.accessibilityLastError.collectAsStateWithLifecycle()
 
     BackHandler(onBack = onClose)
 
@@ -445,6 +446,16 @@ fun DevicePowerSheet(
                             "Accessibility Phone Control: $accessibilityStatusText",
                             style = MaterialTheme.typography.bodySmall,
                             color = accessibilityStatusColor
+                        )
+                        Text(
+                            "Permission enabled: ${if (accessibilityEnabled) "Enabled" else "Not granted"} · Service connected: ${if (accessibilityConnected) "Connected" else "Disconnected"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = hud.textSecondary
+                        )
+                        Text(
+                            "Last connection error: ${accessibilityLastError ?: "None"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (accessibilityLastError != null) hud.warning else hud.textSecondary
                         )
                     }
                 }

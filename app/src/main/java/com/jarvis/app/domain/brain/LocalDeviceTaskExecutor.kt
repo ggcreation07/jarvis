@@ -847,7 +847,9 @@ class LocalDeviceTaskExecutor(
                     LocalTaskAction.FIND_UI_ELEMENT,
                     LocalTaskAction.CLICK_UI_ELEMENT,
                     LocalTaskAction.TYPE_TEXT,
-                    LocalTaskAction.SCROLL_UI
+                    LocalTaskAction.SCROLL_UI,
+                    LocalTaskAction.APP_SEARCH,
+                    LocalTaskAction.CLICK_RESULT
                 )
             ) {
                 val preWait = awaitScreenReadyForUiStep(handle, trackedPackage)
@@ -1405,12 +1407,357 @@ class LocalDeviceTaskExecutor(
                 res
             }
 
+            LocalTaskAction.APP_SEARCH -> executeAppSearchStep(handle, step, trackedPackage, onProgress)
+
+            LocalTaskAction.CLICK_RESULT -> executeClickResultStep(step, trackedPackage, onProgress)
+
             else -> {
                 val effectiveArgs: Map<String, JsonElement> = buildEffectiveStepArgs(step, trackedPackage)
                 toolExecutor.execute(step.action.toolName, effectiveArgs) { eff ->
                     onProgress(TaskProgressEvent.SideEffect(eff))
                 }
             }
+        }
+    }
+
+    private suspend fun executeAppSearchStep(
+        handle: CancellationHandle,
+        step: LocalTaskStep,
+        trackedPackage: String,
+        onProgress: suspend (TaskProgressEvent) -> Unit
+    ): ToolCallExecutionResult {
+        val queryText = step.args["query"].orEmpty().trim()
+        if (queryText.isBlank()) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = "Provide a non-empty search query or URL.",
+                payload = buildJsonObject { put("status", "failed") }
+            )
+        }
+        val expectedPkg = step.expectedPackage.ifBlank { trackedPackage }
+        val appLabel = step.expectedAppLabel.ifBlank { step.args["app_name"].orEmpty() }.ifBlank { expectedPkg.ifBlank { "app" } }
+
+        val initialRead = toolExecutor.readScreenRaw()
+        if (initialRead is ScreenReadResult.Error) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = initialRead.message,
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", initialRead.code.name)
+                }
+            )
+        }
+        var snap = (initialRead as ScreenReadResult.Success).snapshot
+        if (expectedPkg.isNotBlank() && !snap.packageName.equals(expectedPkg, ignoreCase = true)) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = "Expected $appLabel ($expectedPkg) in foreground before searching, but found '${snap.packageName}'.",
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", ScreenInteractionStatus.SCREEN_CHANGED.name)
+                    put("package_name", snap.packageName)
+                }
+            )
+        }
+        if (!snap.hasReadableText() && snap.nodes.none { it.isEditable || it.isClickable }) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = "$appLabel (${snap.packageName}) did not expose any accessible UI nodes, so Jarvis cannot read or type into its search bar.",
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", ScreenReadErrorCode.EMPTY_SCREEN_TREE.name)
+                    put("package_name", snap.packageName)
+                }
+            )
+        }
+
+        var editableNode = findBestSearchEditableNode(snap)
+        if (editableNode == null) {
+            val launcherNode = findSearchLauncherNode(snap)
+            if (launcherNode == null) {
+                return ToolCallExecutionResult(
+                    toolName = step.action.toolName,
+                    ok = false,
+                    summary = "Could not find an accessible search box or search button in $appLabel (${snap.packageName}).",
+                    payload = buildJsonObject {
+                        put("status", "failed")
+                        put("result_code", ScreenInteractionStatus.NOT_FOUND.name)
+                        put("package_name", snap.packageName)
+                    }
+                )
+            }
+            val clickArgs = buildSelectorArgsForNode(launcherNode, snap.packageName)
+            val clickRes = toolExecutor.execute("click_ui_element", clickArgs) { eff ->
+                onProgress(TaskProgressEvent.SideEffect(eff))
+            }
+            if (!clickRes.ok) {
+                return clickRes
+            }
+            val waitedForField = UiWaitPolicy.waitForCondition(
+                timeoutMs = waitConfig.loadingTimeoutMs,
+                pollIntervalMs = waitConfig.pollIntervalMs,
+                maxPolls = waitConfig.maxPolls,
+                nowMs = nowMs,
+                isCancelled = { handle.cancelled.get() },
+                requireNonLoading = true,
+                readFresh = { toolExecutor.readScreenRaw() },
+                condition = { fresh ->
+                    (expectedPkg.isBlank() || fresh.packageName.equals(expectedPkg, ignoreCase = true)) &&
+                        findBestSearchEditableNode(fresh) != null
+                }
+            )
+            when (waitedForField) {
+                is UiWaitOutcome.Satisfied -> {
+                    snap = waitedForField.snapshot
+                    editableNode = findBestSearchEditableNode(snap)
+                }
+                is UiWaitOutcome.ServiceDisconnected -> {
+                    return ToolCallExecutionResult(
+                        toolName = step.action.toolName,
+                        ok = false,
+                        summary = waitedForField.message,
+                        payload = buildJsonObject {
+                            put("status", "failed")
+                            put("result_code", ScreenInteractionStatus.SERVICE_DISCONNECTED.name)
+                        }
+                    )
+                }
+                is UiWaitOutcome.TimedOut -> {
+                    return ToolCallExecutionResult(
+                        toolName = step.action.toolName,
+                        ok = false,
+                        summary = "Clicked search in $appLabel, but no editable search field appeared (${waitedForField.reason}).",
+                        payload = buildJsonObject {
+                            put("status", "failed")
+                            put("result_code", ScreenInteractionStatus.NOT_FOUND.name)
+                            put("package_name", snap.packageName)
+                        }
+                    )
+                }
+            }
+        }
+
+        val targetField = editableNode ?: return ToolCallExecutionResult(
+            toolName = step.action.toolName,
+            ok = false,
+            summary = "No accessible search input field found in $appLabel.",
+            payload = buildJsonObject {
+                put("status", "failed")
+                put("result_code", ScreenInteractionStatus.NOT_FOUND.name)
+                put("package_name", snap.packageName)
+            }
+        )
+
+        val typeArgs = buildTypeSelectorArgsForNode(targetField, snap.packageName).toMutableMap().apply {
+            put("text", JsonPrimitive(queryText))
+            put("submit", JsonPrimitive(true))
+        }
+        val typeRes = toolExecutor.execute("type_text", typeArgs) { eff ->
+            onProgress(TaskProgressEvent.SideEffect(eff))
+        }
+        if (!typeRes.ok) {
+            return typeRes
+        }
+
+        val wasSubmitted = typeRes.payload["submitted"]?.jsonPrimitive?.booleanOrNull ?: false
+        val postWait = UiWaitPolicy.waitForCondition(
+            timeoutMs = waitConfig.actionSettleTimeoutMs,
+            pollIntervalMs = waitConfig.pollIntervalMs,
+            maxPolls = waitConfig.maxPolls,
+            nowMs = nowMs,
+            isCancelled = { handle.cancelled.get() },
+            requireNonLoading = true,
+            readFresh = { toolExecutor.readScreenRaw() },
+            condition = { post ->
+                post.packageName.equals(snap.packageName, ignoreCase = true) &&
+                    (hasScreenOrTargetChanged(snap, post) || isFieldVerified(step.copy(args = mapOf("text" to queryText)), post, queryText))
+            }
+        )
+        val finalPkg = (postWait as? UiWaitOutcome.Satisfied)?.snapshot?.packageName ?: snap.packageName
+        val summary = if (wasSubmitted) {
+            "Searched \"$queryText\" in $appLabel and verified the screen updated."
+        } else {
+            "Entered \"$queryText\" in $appLabel and verified the search box updated."
+        }
+        return ToolCallExecutionResult(
+            toolName = step.action.toolName,
+            ok = true,
+            summary = summary,
+            payload = buildJsonObject {
+                put("status", "ok")
+                put("result_code", "SUCCESS")
+                put("package_name", finalPkg)
+                put("verified", true)
+                put("submitted", wasSubmitted)
+            }
+        )
+    }
+
+    private suspend fun executeClickResultStep(
+        step: LocalTaskStep,
+        trackedPackage: String,
+        onProgress: suspend (TaskProgressEvent) -> Unit
+    ): ToolCallExecutionResult {
+        val expectedPkg = step.expectedPackage.ifBlank { trackedPackage }
+        val position = (step.args["position"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val queryHint = step.args["query"].orEmpty().trim()
+        val read = toolExecutor.readScreenRaw()
+        if (read is ScreenReadResult.Error) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = read.message,
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", read.code.name)
+                }
+            )
+        }
+        val snap = (read as ScreenReadResult.Success).snapshot
+        if (expectedPkg.isNotBlank() && !snap.packageName.equals(expectedPkg, ignoreCase = true)) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = "Screen changed before tapping result: expected '$expectedPkg', found '${snap.packageName}'.",
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", ScreenInteractionStatus.SCREEN_CHANGED.name)
+                    put("package_name", snap.packageName)
+                }
+            )
+        }
+        if (!snap.hasReadableText() && snap.nodes.none { it.isClickable }) {
+            return ToolCallExecutionResult(
+                toolName = step.action.toolName,
+                ok = false,
+                summary = "Current screen (${snap.packageName}) exposed no accessible result items to tap.",
+                payload = buildJsonObject {
+                    put("status", "failed")
+                    put("result_code", ScreenReadErrorCode.EMPTY_SCREEN_TREE.name)
+                    put("package_name", snap.packageName)
+                }
+            )
+        }
+
+        val candidates = findResultCandidateNodes(snap, queryHint)
+        val chosen = candidates.getOrNull(position - 1) ?: return ToolCallExecutionResult(
+            toolName = step.action.toolName,
+            ok = false,
+            summary = "Could not find accessible result item #$position on '${snap.packageName}'.",
+            payload = buildJsonObject {
+                put("status", "failed")
+                put("result_code", ScreenInteractionStatus.NOT_FOUND.name)
+                put("package_name", snap.packageName)
+            }
+        )
+        val clickArgs = buildSelectorArgsForNode(chosen, snap.packageName)
+        return toolExecutor.execute("click_ui_element", clickArgs) { eff ->
+            onProgress(TaskProgressEvent.SideEffect(eff))
+        }
+    }
+
+    private fun findBestSearchEditableNode(snapshot: com.jarvis.app.platform.ScreenSnapshot): com.jarvis.app.platform.UiNodeSnapshot? {
+        val editables = snapshot.nodes.filter {
+            it.isVisibleToUser && it.isEnabled && it.isEditable && !it.isPassword &&
+                !SensitiveUiActionPolicy.isBlockedCredentialField(it)
+        }
+        if (editables.isEmpty()) return null
+        val searchLike = editables.firstOrNull { node ->
+            val combined = "${node.viewId} ${node.hintText} ${node.contentDescription} ${node.text}".lowercase()
+            combined.contains("search") || combined.contains("url") || combined.contains("query") ||
+                combined.contains("address") || combined.contains("web") || combined.contains("find")
+        }
+        return searchLike ?: editables.singleOrNull()
+    }
+
+    private fun findSearchLauncherNode(snapshot: com.jarvis.app.platform.ScreenSnapshot): com.jarvis.app.platform.UiNodeSnapshot? {
+        val candidates = snapshot.nodes.filter { node ->
+            if (!node.isVisibleToUser || !node.isEnabled || node.isPassword) return@filter false
+            val normText = SensitiveUiActionPolicy.normalizeForMatch(node.text)
+            val normDesc = SensitiveUiActionPolicy.normalizeForMatch(node.contentDescription)
+            val normHint = SensitiveUiActionPolicy.normalizeForMatch(node.hintText)
+            val normId = SensitiveUiActionPolicy.normalizeForMatch(node.viewId)
+            val combined = "$normText $normDesc $normHint $normId"
+            val looksSearch = combined.contains("search") || normId.contains("url bar")
+            looksSearch && !SensitiveUiActionPolicy.isSensitiveText(node.text, node.contentDescription, node.viewId, packageName = snapshot.packageName)
+        }
+        return candidates.firstOrNull { it.isClickable } ?: candidates.firstOrNull()
+    }
+
+    private fun findResultCandidateNodes(
+        snapshot: com.jarvis.app.platform.ScreenSnapshot,
+        queryHint: String
+    ): List<com.jarvis.app.platform.UiNodeSnapshot> {
+        val ignoreWords = setOf(
+            "search", "clear", "close", "back", "home", "voice search", "mic", "microphone",
+            "filters", "filter", "sort", "menu", "more options", "sponsored", "ad", "install"
+        )
+        val queryTokens = queryHint.lowercase()
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 }
+
+        val rawCandidates = snapshot.nodes.filter { node ->
+            if (!node.isVisibleToUser || !node.isEnabled || node.isEditable || node.isPassword) return@filter false
+            val label = node.text.ifBlank { node.contentDescription }.trim()
+            if (label.length < 3) return@filter false
+            val lowerLabel = label.lowercase()
+            val lowerId = node.viewId.lowercase()
+            if (lowerLabel in ignoreWords) return@filter false
+            if (lowerId.contains("search") || lowerId.contains("toolbar") || lowerId.contains("nav") || lowerId.contains("url_bar")) {
+                return@filter false
+            }
+            if (lowerLabel.startsWith("search ") && node.bounds.top < 300) return@filter false
+            node.isClickable || lowerId.contains("title") || lowerId.contains("video") || lowerId.contains("result") || lowerId.contains("item")
+        }
+        val deduplicated = rawCandidates.distinctBy { it.text.ifBlank { it.contentDescription }.trim().lowercase() }
+        val sorted = if (queryTokens.isNotEmpty()) {
+            deduplicated.sortedWith(
+                compareByDescending<com.jarvis.app.platform.UiNodeSnapshot> { node ->
+                    val lbl = (node.text + " " + node.contentDescription).lowercase()
+                    queryTokens.count { token -> lbl.contains(token) }
+                }.thenBy { it.bounds.top }.thenBy { it.index }
+            )
+        } else {
+            deduplicated.sortedWith(compareBy({ it.bounds.top }, { it.index }))
+        }
+        return sorted
+    }
+
+    private fun buildSelectorArgsForNode(
+        node: com.jarvis.app.platform.UiNodeSnapshot,
+        pkg: String
+    ): Map<String, JsonElement> = buildMap {
+        if (pkg.isNotBlank()) put("expected_package", JsonPrimitive(pkg))
+        when {
+            node.viewId.isNotBlank() && node.text.isBlank() && node.contentDescription.isBlank() ->
+                put("view_id", JsonPrimitive(node.viewId))
+            node.contentDescription.isNotBlank() ->
+                put("content_description", JsonPrimitive(node.contentDescription))
+            node.text.isNotBlank() ->
+                put("text", JsonPrimitive(node.text))
+            node.hintText.isNotBlank() ->
+                put("hint", JsonPrimitive(node.hintText))
+            node.viewId.isNotBlank() ->
+                put("view_id", JsonPrimitive(node.viewId))
+        }
+    }
+
+    private fun buildTypeSelectorArgsForNode(
+        node: com.jarvis.app.platform.UiNodeSnapshot,
+        pkg: String
+    ): Map<String, JsonElement> = buildMap {
+        if (pkg.isNotBlank()) put("expected_package", JsonPrimitive(pkg))
+        when {
+            node.viewId.isNotBlank() -> put("view_id", JsonPrimitive(node.viewId))
+            node.hintText.isNotBlank() -> put("hint", JsonPrimitive(node.hintText))
+            node.contentDescription.isNotBlank() -> put("content_description", JsonPrimitive(node.contentDescription))
+            node.text.isNotBlank() -> put("target_text", JsonPrimitive(node.text))
+            else -> put("class_name", JsonPrimitive(node.className))
         }
     }
 
@@ -1428,7 +1775,9 @@ class LocalDeviceTaskExecutor(
                 LocalTaskAction.FIND_UI_ELEMENT,
                 LocalTaskAction.CLICK_UI_ELEMENT,
                 LocalTaskAction.TYPE_TEXT,
-                LocalTaskAction.SCROLL_UI
+                LocalTaskAction.SCROLL_UI,
+                LocalTaskAction.APP_SEARCH,
+                LocalTaskAction.CLICK_RESULT
             )
         ) {
             val resolvedPkg = step.expectedPackage.ifBlank { trackedPackage }
@@ -1608,7 +1957,9 @@ class LocalDeviceTaskExecutor(
                 return StepVerifyResult(trackedPackage = resultPkg.ifBlank { clearedPkg })
             }
             LocalTaskAction.CLICK_UI_ELEMENT,
+            LocalTaskAction.CLICK_RESULT,
             LocalTaskAction.TYPE_TEXT,
+            LocalTaskAction.APP_SEARCH,
             LocalTaskAction.SCROLL_UI -> {
                 // Handled below via bounded independent screen hierarchy verification
             }
@@ -1641,12 +1992,14 @@ class LocalDeviceTaskExecutor(
                         true
                     } else {
                         when (step.action) {
-                            LocalTaskAction.CLICK_UI_ELEMENT -> hasScreenOrTargetChanged(preActionSnapshot, postSnap)
+                            LocalTaskAction.CLICK_UI_ELEMENT,
+                            LocalTaskAction.CLICK_RESULT -> hasScreenOrTargetChanged(preActionSnapshot, postSnap)
                             LocalTaskAction.SCROLL_UI -> hasScrollChanged(preActionSnapshot, postSnap)
-                            LocalTaskAction.TYPE_TEXT -> {
-                                val rawText = step.args["text"].orEmpty()
+                            LocalTaskAction.TYPE_TEXT,
+                            LocalTaskAction.APP_SEARCH -> {
+                                val rawText = step.args["text"].orEmpty().ifBlank { step.args["query"].orEmpty() }
                                 val verifiedField = toolResult.payload["verified"]?.jsonPrimitive?.booleanOrNull ?: false
-                                verifiedField || isFieldVerified(step, postSnap, rawText)
+                                verifiedField || hasScreenOrTargetChanged(preActionSnapshot, postSnap) || isFieldVerified(step, postSnap, rawText)
                             }
                         }
                     }
@@ -1725,11 +2078,13 @@ class LocalDeviceTaskExecutor(
                             "Verification timed out while screen remained in loading state (${waitOutcome.loadingIndicators.joinToString(", ")})."
                         } else {
                             when (step.action) {
-                                LocalTaskAction.CLICK_UI_ELEMENT ->
+                                LocalTaskAction.CLICK_UI_ELEMENT,
+                                LocalTaskAction.CLICK_RESULT ->
                                     "Verification failed: Click on '${step.description}' showed no verified UI change after 2 attempts."
                                 LocalTaskAction.SCROLL_UI ->
                                     "Verification failed: scroll container state remained unchanged after 2 verification attempts."
-                                LocalTaskAction.TYPE_TEXT ->
+                                LocalTaskAction.TYPE_TEXT,
+                                LocalTaskAction.APP_SEARCH ->
                                     "Verification failed: target input field did not reflect entered text after 2 attempts."
                             }
                         }
@@ -1866,7 +2221,9 @@ class LocalDeviceTaskExecutor(
                     LocalTaskAction.WAIT_FOR_APP,
                     LocalTaskAction.VERIFY_FOREGROUND_APP,
                     LocalTaskAction.CLICK_UI_ELEMENT,
+                    LocalTaskAction.CLICK_RESULT,
                     LocalTaskAction.TYPE_TEXT,
+                    LocalTaskAction.APP_SEARCH,
                     LocalTaskAction.SCROLL_UI
                 )
             }
@@ -1944,7 +2301,9 @@ class LocalDeviceTaskExecutor(
         LocalTaskAction.READ_SCREEN,
         LocalTaskAction.FIND_UI_ELEMENT,
         LocalTaskAction.CLICK_UI_ELEMENT,
+        LocalTaskAction.CLICK_RESULT,
         LocalTaskAction.TYPE_TEXT,
+        LocalTaskAction.APP_SEARCH,
         LocalTaskAction.SCROLL_UI
     )
 

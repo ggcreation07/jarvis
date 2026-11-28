@@ -83,8 +83,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val quotaSnapshots: StateFlow<List<QuotaUsageSnapshot>> get() = runtime.quotaSnapshots
     val accessibilityEnabled: StateFlow<Boolean> get() = runtime.accessibilityEnabled
     val accessibilityConnected: StateFlow<Boolean> get() = runtime.accessibilityConnected
+    val accessibilityLastError: StateFlow<String?> get() = runtime.accessibilityLastError
     val notificationAccessEnabled: StateFlow<Boolean> get() = runtime.notificationAccessEnabled
     val notificationListenerConnected: StateFlow<Boolean> get() = runtime.notificationListenerConnected
+    val notificationLastError: StateFlow<String?> get() = runtime.notificationLastError
     val qrResultBitmap: StateFlow<Bitmap?> get() = runtime.qrResultBitmap
     val clipboardPreview: StateFlow<String> get() = runtime.clipboardPreview
     val remoteConnectionStatus: StateFlow<String> get() = runtime.remoteConnectionStatus
@@ -100,6 +102,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun showBanner(msg: String) = runtime.showBanner(msg)
 
     fun refreshServiceStatus() = runtime.refreshServiceStatus()
+
+    fun reconnectServices() = runtime.reconnectServices()
 
     fun refreshTelemetryAndWeather() = runtime.refreshTelemetryAndWeather()
 
@@ -256,6 +260,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun openAccessibilitySettings() = runtime.openAccessibilitySettings()
 
     fun openDefaultAssistantSettings() = runtime.openDefaultAssistantSettings()
+
+    fun openAppDetailsSettings() = runtime.openAppDetailsSettings()
 
     companion object {
         fun factory(application: Application): ViewModelProvider.Factory =

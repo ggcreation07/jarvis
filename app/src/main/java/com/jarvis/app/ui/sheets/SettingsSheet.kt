@@ -86,8 +86,10 @@ fun SettingsSheet(
     val quotaSnapshots by viewModel.quotaSnapshots.collectAsStateWithLifecycle()
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsStateWithLifecycle()
     val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
+    val accessibilityLastError by viewModel.accessibilityLastError.collectAsStateWithLifecycle()
     val notificationEnabled by viewModel.notificationAccessEnabled.collectAsStateWithLifecycle()
     val notificationConnected by viewModel.notificationListenerConnected.collectAsStateWithLifecycle()
+    val notificationLastError by viewModel.notificationLastError.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetryState.collectAsStateWithLifecycle()
 
     var search by remember { mutableStateOf("") }
@@ -550,6 +552,18 @@ fun SettingsSheet(
                                 color = notifStatusColor,
                                 modifier = Modifier.testTag("notification_reader_status_text")
                             )
+                            Text(
+                                text = "Permission enabled: ${if (notificationEnabled) "Enabled" else "Not granted"} · Service connected: ${if (notificationConnected) "Connected" else "Disconnected"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = hud.textSecondary,
+                                modifier = Modifier.testTag("notification_reader_breakdown_text")
+                            )
+                            Text(
+                                text = "Last connection error: ${notificationLastError ?: "None"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (notificationLastError != null) hud.warning else hud.textSecondary,
+                                modifier = Modifier.testTag("notification_reader_last_error_text")
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
@@ -617,20 +631,28 @@ fun SettingsSheet(
                                     }
                                 }
                             }
-                            if (!notificationConnected) {
-                                Button(
-                                    onClick = { viewModel.openNotificationListenerSettings() },
-                                    colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
-                                    modifier = Modifier.testTag("open_notification_settings_button")
-                                ) {
-                                    Text("Open Notification Settings")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!notificationConnected) {
+                                    Button(
+                                        onClick = { viewModel.openNotificationListenerSettings() },
+                                        colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
+                                        modifier = Modifier.testTag("open_notification_settings_button")
+                                    ) {
+                                        Text("Notification Settings")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { viewModel.openNotificationListenerSettings() },
+                                        modifier = Modifier.testTag("open_notification_settings_button")
+                                    ) {
+                                        Text("Notification Settings")
+                                    }
                                 }
-                            } else {
                                 OutlinedButton(
-                                    onClick = { viewModel.openNotificationListenerSettings() },
-                                    modifier = Modifier.testTag("open_notification_settings_button")
+                                    onClick = { viewModel.reconnectServices() },
+                                    modifier = Modifier.testTag("reconnect_services_button")
                                 ) {
-                                    Text("Open Notification Settings")
+                                    Text("Refresh / Reconnect")
                                 }
                             }
 
@@ -647,18 +669,50 @@ fun SettingsSheet(
                             Text(
                                 text = "Accessibility Phone Control: $accessibilityStatusText",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = accessibilityStatusColor
+                                color = accessibilityStatusColor,
+                                modifier = Modifier.testTag("accessibility_status_text")
                             )
-                            if (!accessibilityConnected) {
-                                Button(
-                                    onClick = { viewModel.openAccessibilitySettings() },
-                                    colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background)
-                                ) {
-                                    Text("Open Accessibility Settings")
+                            Text(
+                                text = "Permission enabled: ${if (accessibilityEnabled) "Enabled" else "Not granted"} · Service connected: ${if (accessibilityConnected) "Connected" else "Disconnected"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = hud.textSecondary,
+                                modifier = Modifier.testTag("accessibility_breakdown_text")
+                            )
+                            Text(
+                                text = "Last connection error: ${accessibilityLastError ?: "None"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (accessibilityLastError != null) hud.warning else hud.textSecondary,
+                                modifier = Modifier.testTag("accessibility_last_error_text")
+                            )
+                            if ((accessibilityEnabled && !accessibilityConnected) || (notificationEnabled && !notificationConnected)) {
+                                Text(
+                                    text = "MIUI / Android 9 tip: allow Autostart, set Battery saver to No restrictions in App Info, then toggle the service off/on if Android still shows Disconnected.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = hud.textSecondary
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!accessibilityConnected) {
+                                    Button(
+                                        onClick = { viewModel.openAccessibilitySettings() },
+                                        colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
+                                        modifier = Modifier.testTag("open_accessibility_settings_button")
+                                    ) {
+                                        Text("Accessibility Settings")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { viewModel.openAccessibilitySettings() },
+                                        modifier = Modifier.testTag("open_accessibility_settings_button")
+                                    ) {
+                                        Text("Accessibility Settings")
+                                    }
                                 }
-                            } else {
-                                OutlinedButton(onClick = { viewModel.openAccessibilitySettings() }) {
-                                    Text("Open Accessibility Settings")
+                                OutlinedButton(
+                                    onClick = { viewModel.openAppDetailsSettings() },
+                                    modifier = Modifier.testTag("accessibility_battery_help_button")
+                                ) {
+                                    Text("App Info & Battery")
                                 }
                             }
                         }

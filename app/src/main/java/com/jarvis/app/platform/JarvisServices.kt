@@ -25,6 +25,15 @@ data class NotificationItem(
     val postTime: Long
 )
 
+data class ServiceConnectionStatus(
+    val permissionEnabled: Boolean = false,
+    val serviceConnected: Boolean = false,
+    val lastConnectionError: String? = null,
+    val lastConnectedAtMs: Long = 0L,
+    val lastDisconnectedAtMs: Long = 0L,
+    val lastReconnectAttemptMs: Long = 0L
+)
+
 data class NotificationReadBatch(
     val connected: Boolean,
     val items: List<NotificationItem> = emptyList(),
@@ -72,6 +81,9 @@ object NotificationSensitivityFilter {
 
 class JarvisNotificationListener : NotificationListenerService() {
     companion object {
+        private const val MIN_REBIND_INTERVAL_MS = 10_000L
+        private const val MANUAL_REBIND_MIN_INTERVAL_MS = 1_500L
+
         @Volatile
         var instance: JarvisNotificationListener? = null
 
@@ -82,20 +94,110 @@ class JarvisNotificationListener : NotificationListenerService() {
         private val _isConnectedState = MutableStateFlow(false)
         val isConnectedState: StateFlow<Boolean> = _isConnectedState.asStateFlow()
 
+        private val _lastConnectionError = MutableStateFlow<String?>(null)
+        val lastConnectionError: StateFlow<String?> = _lastConnectionError.asStateFlow()
+
+        @Volatile
+        private var lastConnectedAtMs: Long = 0L
+
+        @Volatile
+        private var lastDisconnectedAtMs: Long = 0L
+
+        @Volatile
+        private var lastReconnectAttemptMs: Long = 0L
+
+        @Volatile
+        internal var nowMsProvider: () -> Long = { System.currentTimeMillis() }
+
+        @Volatile
+        internal var rebindInvokerForTest: ((ComponentName) -> Unit)? = null
+
         fun isConnectedNow(): Boolean = isConnected && instance != null
 
         fun isEnabled(context: Context): Boolean =
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
-        private fun updateConnectionState(service: JarvisNotificationListener?, connected: Boolean) {
+        fun diagnoseState(context: Context): ServiceConnectionStatus {
+            val enabled = runCatching { isEnabled(context) }.getOrDefault(false)
+            val connected = isConnectedNow()
+            val error = when {
+                connected -> null
+                !_lastConnectionError.value.isNullOrBlank() -> _lastConnectionError.value
+                enabled -> "Enabled in Android Settings, waiting for system binder connection (onListenerConnected). On Xiaomi/MIUI or Android 9, enable Autostart and disable battery optimization, then tap Refresh & Reconnect."
+                else -> null
+            }
+            return ServiceConnectionStatus(
+                permissionEnabled = enabled,
+                serviceConnected = connected,
+                lastConnectionError = error,
+                lastConnectedAtMs = lastConnectedAtMs,
+                lastDisconnectedAtMs = lastDisconnectedAtMs,
+                lastReconnectAttemptMs = lastReconnectAttemptMs
+            )
+        }
+
+        fun requestRebindIfEnabledAndDisconnected(
+            context: Context,
+            force: Boolean = false
+        ): Boolean {
+            if (isConnectedNow()) return false
+            val enabled = runCatching { isEnabled(context) }.getOrDefault(false)
+            if (!enabled) return false
+
+            val now = nowMsProvider()
+            val minGap = if (force) MANUAL_REBIND_MIN_INTERVAL_MS else MIN_REBIND_INTERVAL_MS
+            val prevAttempt = lastReconnectAttemptMs
+            if (prevAttempt > 0L && (now - prevAttempt) in 0L until minGap) {
+                return false
+            }
+            lastReconnectAttemptMs = now
+
+            val component = ComponentName(context.applicationContext, JarvisNotificationListener::class.java)
+            return try {
+                val testInvoker = rebindInvokerForTest
+                if (testInvoker != null) {
+                    testInvoker(component)
+                } else {
+                    requestRebind(component)
+                }
+                true
+            } catch (e: SecurityException) {
+                _lastConnectionError.value =
+                    "Notification Listener rebind blocked by system (${e.message ?: "SecurityException"}). Re-enable JARVIS in Notification Access."
+                false
+            } catch (e: Exception) {
+                _lastConnectionError.value =
+                    "Failed to request Notification Listener rebind (${e.message ?: e::class.java.simpleName})."
+                false
+            }
+        }
+
+        private fun updateConnectionState(
+            service: JarvisNotificationListener?,
+            connected: Boolean,
+            errorReason: String?
+        ) {
+            val now = nowMsProvider()
             instance = service
             isConnected = connected
             _isConnectedState.value = connected
+            if (connected) {
+                lastConnectedAtMs = now
+                _lastConnectionError.value = null
+            } else {
+                lastDisconnectedAtMs = now
+                _lastConnectionError.value = errorReason
+            }
         }
 
         internal fun resetConnectionStateForTest() {
             activeNotificationsProviderForTest = null
-            updateConnectionState(null, false)
+            rebindInvokerForTest = null
+            nowMsProvider = { System.currentTimeMillis() }
+            lastConnectedAtMs = 0L
+            lastDisconnectedAtMs = 0L
+            lastReconnectAttemptMs = 0L
+            updateConnectionState(null, false, null)
         }
 
         @Volatile
@@ -104,16 +206,22 @@ class JarvisNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        updateConnectionState(this, true)
+        updateConnectionState(this, true, null)
     }
 
     override fun onListenerDisconnected() {
-        updateConnectionState(null, false)
+        updateConnectionState(
+            null,
+            false,
+            "Android disconnected Notification Listener (onListenerDisconnected)."
+        )
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        updateConnectionState(null, false)
+        val reason = _lastConnectionError.value
+            ?: if (isConnected) "Notification Listener destroyed by system." else null
+        updateConnectionState(null, false, reason)
         super.onDestroy()
     }
 
@@ -258,6 +366,15 @@ class JarvisAccessibilityService : AccessibilityService() {
         private val _isConnectedState = MutableStateFlow(false)
         val isConnectedState: StateFlow<Boolean> = _isConnectedState.asStateFlow()
 
+        private val _lastConnectionError = MutableStateFlow<String?>(null)
+        val lastConnectionError: StateFlow<String?> = _lastConnectionError.asStateFlow()
+
+        @Volatile
+        private var lastConnectedAtMs: Long = 0L
+
+        @Volatile
+        private var lastDisconnectedAtMs: Long = 0L
+
         private val _liveSnapshotState = MutableStateFlow(AccessibilityLiveSnapshotState())
         val liveSnapshotState: StateFlow<AccessibilityLiveSnapshotState> = _liveSnapshotState.asStateFlow()
 
@@ -296,13 +413,44 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        private fun updateConnectionState(service: JarvisAccessibilityService?, connected: Boolean) {
+        fun diagnoseState(context: Context): ServiceConnectionStatus {
+            val enabled = runCatching { isEnabled(context) }.getOrDefault(false)
+            val connected = isConnectedNow()
+            val error = when {
+                connected -> _lastConnectionError.value
+                !_lastConnectionError.value.isNullOrBlank() -> _lastConnectionError.value
+                enabled -> "Enabled in Android Settings, but onServiceConnected() has not bound yet. On Android 9 or Xiaomi/MIUI, allow Autostart, disable battery restrictions, or toggle JARVIS Phone Control off and back on in Accessibility Settings."
+                else -> null
+            }
+            return ServiceConnectionStatus(
+                permissionEnabled = enabled,
+                serviceConnected = connected,
+                lastConnectionError = error,
+                lastConnectedAtMs = lastConnectedAtMs,
+                lastDisconnectedAtMs = lastDisconnectedAtMs
+            )
+        }
+
+        internal fun recordRuntimeError(message: String?) {
+            _lastConnectionError.value = message
+        }
+
+        private fun updateConnectionState(
+            service: JarvisAccessibilityService?,
+            connected: Boolean,
+            errorReason: String?
+        ) {
+            val now = nowMsProvider()
             instance = service
             isConnected = connected
             _isConnectedState.value = connected
             if (!connected) {
+                lastDisconnectedAtMs = now
+                _lastConnectionError.value = errorReason
                 _liveSnapshotState.value = AccessibilityLiveSnapshotState()
             } else {
+                lastConnectedAtMs = now
+                _lastConnectionError.value = null
                 _liveSnapshotState.value = _liveSnapshotState.value.copy(connected = true)
             }
         }
@@ -310,7 +458,9 @@ class JarvisAccessibilityService : AccessibilityService() {
         internal fun resetConnectionStateForTest() {
             nowMsProvider = { System.currentTimeMillis() }
             onLiveSnapshotUpdated = null
-            updateConnectionState(null, false)
+            lastConnectedAtMs = 0L
+            lastDisconnectedAtMs = 0L
+            updateConnectionState(null, false, null)
         }
     }
 
@@ -328,7 +478,27 @@ class JarvisAccessibilityService : AccessibilityService() {
         lastEventRefreshMs = 0L
         lastEventTypeHandled = 0
         lastEventPackage = ""
-        updateConnectionState(this, true)
+        updateConnectionState(this, true, null)
+        runCatching {
+            val initial = ScreenReaderEngine(
+                windowSource = createWindowSource(),
+                maxAttempts = 1,
+                retryDelayMs = 0L,
+                nowMs = nowMsProvider
+            ).readScreenImmediate()
+            if (initial is ScreenReadResult.Success) {
+                val snap = initial.snapshot
+                _liveSnapshotState.value = AccessibilityLiveSnapshotState(
+                    connected = true,
+                    activePackage = snap.packageName,
+                    lastEventType = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                    lastEventTimeMs = nowMsProvider(),
+                    hasAccessibleText = snap.hasReadableText(),
+                    latestSnapshot = snap
+                )
+                onLiveSnapshotUpdated?.invoke(snap)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -386,29 +556,35 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
-        updateConnectionState(null, false)
+        updateConnectionState(
+            null,
+            false,
+            "Accessibility service unbound by system (onUnbind). Toggle JARVIS Phone Control off and on in Accessibility Settings."
+        )
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        updateConnectionState(null, false)
+        val reason = _lastConnectionError.value
+            ?: if (isConnected) "Accessibility service destroyed by system." else null
+        updateConnectionState(null, false, reason)
         super.onDestroy()
     }
 
     fun performHome(): Boolean =
-        isConnected && performGlobalAction(GLOBAL_ACTION_HOME)
+        isConnectedNow() && performGlobalAction(GLOBAL_ACTION_HOME)
 
     fun performBack(): Boolean =
-        isConnected && performGlobalAction(GLOBAL_ACTION_BACK)
+        isConnectedNow() && performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun performRecents(): Boolean =
-        isConnected && performGlobalAction(GLOBAL_ACTION_RECENTS)
+        isConnectedNow() && performGlobalAction(GLOBAL_ACTION_RECENTS)
 
     fun performNotifications(): Boolean =
-        isConnected && performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        isConnectedNow() && performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
 
     fun performQuickSettings(): Boolean =
-        isConnected && performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        isConnectedNow() && performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
 
     fun performNavigationAction(action: String): Boolean? = when (action) {
         "back" -> performBack()
@@ -487,6 +663,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     suspend fun typeTextInUiElement(
         query: UiElementQuery,
         textToEnter: String,
+        submit: Boolean = false,
         maxAttempts: Int = ScreenReaderEngine.DEFAULT_MAX_ATTEMPTS,
         retryDelayMs: Long = ScreenReaderEngine.DEFAULT_RETRY_DELAY_MS
     ): TypeTextResult {
@@ -495,7 +672,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             maxAttempts = maxAttempts,
             retryDelayMs = retryDelayMs
         )
-        return engine.typeText(query, textToEnter)
+        return engine.typeText(query, textToEnter, submit = submit)
     }
 
     suspend fun scrollUiContainer(

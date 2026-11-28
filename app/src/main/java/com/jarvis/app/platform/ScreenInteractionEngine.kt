@@ -146,7 +146,8 @@ data class TypeTextResult(
     val packageName: String = "",
     val fieldLabel: String = "",
     val fingerprint: String = "",
-    val verified: Boolean = false
+    val verified: Boolean = false,
+    val submitted: Boolean = false
 )
 
 data class ScrollUiResult(
@@ -859,7 +860,11 @@ class ScreenInteractionEngine(
         }
     }
 
-    suspend fun typeText(query: UiElementQuery, textToEnter: String): TypeTextResult {
+    suspend fun typeText(
+        query: UiElementQuery,
+        textToEnter: String,
+        submit: Boolean = false
+    ): TypeTextResult {
         if (textToEnter.isBlank()) {
             return TypeTextResult(
                 status = ScreenInteractionStatus.ACTION_FAILED,
@@ -964,6 +969,20 @@ class ScreenInteractionEngine(
 
             var liveOutcome = ScreenInteractionStatus.SCREEN_CHANGED
             var verifiedAfterSet = false
+            var submittedAfterSet = false
+            val allowSubmitForField = submit &&
+                !traversalMatch.isCredentialField &&
+                !SensitiveUiActionPolicy.isBlockedCredentialField(
+                    match.snapshot,
+                    traversalMatch.ancestorContextFields
+                ) &&
+                !SensitiveUiActionPolicy.isSensitiveInputCandidate(
+                    packageName = inspection.packageName,
+                    snapshot = match.snapshot,
+                    ancestorFields = traversalMatch.ancestorContextFields,
+                    screenActionLabels = inspection.screenActionLabels
+                )
+
             walkPath(root, match.nodePath) { liveTarget ->
                 val livePassword = isPasswordNode(liveTarget)
                 val liveSnap = buildSnapshot(0, match.nodePath.size, liveTarget, inspection.packageName, livePassword)
@@ -989,6 +1008,20 @@ class ScreenInteractionEngine(
                         false
                     }
                     else -> {
+                        if (!liveSnap.isFocused) {
+                            try {
+                                liveTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                            } catch (_: Exception) {
+                                // Some nodes do not require explicit ACTION_FOCUS.
+                            }
+                            if (liveSnap.isClickable && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                                try {
+                                    liveTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                                } catch (_: Exception) {
+                                    // Best-effort focus activation on Android 9/10.
+                                }
+                            }
+                        }
                         val setArgs = Bundle().apply {
                             putCharSequence(
                                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
@@ -1014,7 +1047,7 @@ class ScreenInteractionEngine(
                             } catch (_: Exception) {
                                 ""
                             }
-                            val verified = if (directText == textToEnter) {
+                            val verified = if (matchesExpectedEnteredText(directText, textToEnter)) {
                                 true
                             } else {
                                 verifyFieldTextFromFreshRoot(
@@ -1025,6 +1058,13 @@ class ScreenInteractionEngine(
                             }
                             if (verified) {
                                 verifiedAfterSet = true
+                                if (allowSubmitForField) {
+                                    submittedAfterSet = trySubmitNonSensitiveSearch(
+                                        liveTarget = liveTarget,
+                                        fallbackRoot = root,
+                                        expectedPackage = inspection.packageName
+                                    )
+                                }
                                 liveOutcome = ScreenInteractionStatus.SUCCESS
                                 true
                             } else {
@@ -1039,11 +1079,16 @@ class ScreenInteractionEngine(
             when (liveOutcome) {
                 ScreenInteractionStatus.SUCCESS -> TypeTextResult(
                     status = ScreenInteractionStatus.SUCCESS,
-                    message = "Entered ${textToEnter.length} characters into '${match.displayLabel}' in ${inspection.packageName} and verified the field updated.",
+                    message = if (submittedAfterSet) {
+                        "Entered ${textToEnter.length} characters into '${match.displayLabel}' in ${inspection.packageName}, verified, and submitted Search."
+                    } else {
+                        "Entered ${textToEnter.length} characters into '${match.displayLabel}' in ${inspection.packageName} and verified the field updated."
+                    },
                     packageName = inspection.packageName,
                     fieldLabel = match.displayLabel,
                     fingerprint = match.fingerprint,
-                    verified = verifiedAfterSet
+                    verified = verifiedAfterSet,
+                    submitted = submittedAfterSet
                 )
                 ScreenInteractionStatus.PASSWORD_FIELD -> TypeTextResult(
                     status = ScreenInteractionStatus.PASSWORD_FIELD,
@@ -1537,6 +1582,106 @@ class ScreenInteractionEngine(
         return indicators.distinct()
     }
 
+    private fun matchesExpectedEnteredText(actual: String, expected: String): Boolean {
+        if (expected.isBlank() || actual.isBlank()) return false
+        if (actual == expected || actual.trim() == expected.trim()) return true
+        val normExpected = expected.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removeSuffix("/")
+        val normActual = actual.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removeSuffix("/")
+        return normExpected.isNotBlank() && normActual.equals(normExpected, ignoreCase = false)
+    }
+
+    private fun trySubmitNonSensitiveSearch(
+        liveTarget: AccessibilityNodeInfo,
+        fallbackRoot: AccessibilityNodeInfo,
+        expectedPackage: String
+    ): Boolean {
+        // 1. On API 30+ (Android 11+), invoke IME Enter directly on the search/URL box when supported.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val imeSubmitted = try {
+                liveTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } catch (_: Exception) {
+                false
+            }
+            if (imeSubmitted) return true
+        }
+
+        // 2. Android 9/10 fallback (or if ACTION_IME_ENTER returned false): safely click a single explicit Search/Go button.
+        val fresh = acquireSingleExternalRoot()
+        val scanRoot = if (fresh is RootAcquisition.Ready) fresh.root else fallbackRoot
+        return try {
+            val scanPkg = safePkg(scanRoot)
+            if (isOwnPackage(scanPkg) ||
+                (expectedPackage.isNotBlank() && scanPkg.isNotBlank() && !scanPkg.equals(expectedPackage, ignoreCase = true))
+            ) {
+                return false
+            }
+            val safeSearchButtonPaths = mutableListOf<List<Int>>()
+            val blockedActionPattern = Regex("\\b(send|pay|buy|purchase|delete|remove|confirm|login|sign\\s*in|post|publish|checkout|order|install|uninstall)\\b")
+            val searchButtonPattern = Regex("^(?:search|go|search_go_btn|search_button|submit_search|action_search|ime_search|go_button|search\\s+icon|search\\s+youtube|search\\s+google\\s+play)$")
+
+            var visited = 0
+            fun scan(node: AccessibilityNodeInfo, depth: Int, path: List<Int>) {
+                if (visited >= maxNodes || depth > maxDepth) return
+                visited += 1
+                val pkg = safePkg(node)
+                if (pkg.isNotEmpty() && isOwnPackage(pkg)) return
+                val isPass = isPasswordNode(node)
+                if (!isPass) {
+                    val snap = buildSnapshot(visited - 1, depth, node, scanPkg.ifBlank { expectedPackage }, false)
+                    if (snap.isVisibleToUser && snap.isEnabled && snap.isClickable && !snap.isEditable) {
+                        val normText = SensitiveUiActionPolicy.normalizeForMatch(snap.text)
+                        val normDesc = SensitiveUiActionPolicy.normalizeForMatch(snap.contentDescription)
+                        val normId = SensitiveUiActionPolicy.normalizeForMatch(snap.viewId)
+                        val combined = listOf(normText, normDesc, normId).filter { it.isNotBlank() }.joinToString(" ")
+                        val looksDangerous = blockedActionPattern.containsMatchIn(combined) ||
+                            SensitiveUiActionPolicy.isSensitiveText(snap.text, snap.contentDescription, snap.viewId, packageName = snap.packageName)
+                        val looksSafeSearchBtn = searchButtonPattern.matches(normText) ||
+                            searchButtonPattern.matches(normDesc) ||
+                            searchButtonPattern.matches(normId) ||
+                            normId.endsWith("search_go_btn") ||
+                            normId.endsWith("search_button")
+                        if (!looksDangerous && looksSafeSearchBtn) {
+                            safeSearchButtonPaths.add(path)
+                        }
+                    }
+                }
+                val count = try { node.childCount } catch (_: Exception) { 0 }
+                for (i in 0 until count) {
+                    if (visited >= maxNodes) break
+                    val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
+                    try {
+                        scan(child, depth + 1, path + i)
+                    } finally {
+                        recycleTracked(child)
+                    }
+                }
+            }
+            scan(scanRoot, 0, emptyList())
+            val targetPath = safeSearchButtonPaths.firstOrNull() ?: return false
+            walkPath(scanRoot, targetPath) { btn ->
+                if (!safeBool { btn.isEnabled } || !safeBool { btn.isVisibleToUser } || !safeBool { btn.isClickable }) {
+                    false
+                } else {
+                    try {
+                        btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+        } finally {
+            if (fresh is RootAcquisition.Ready) {
+                recycleTracked(fresh.root)
+            }
+        }
+    }
+
     private fun verifyFieldTextFromFreshRoot(
         expectedPackage: String,
         nodePath: List<Int>,
@@ -1562,7 +1707,7 @@ class ScreenInteractionEngine(
                         } catch (_: Exception) {
                             ""
                         }
-                        updated == expectedText
+                        matchesExpectedEnteredText(updated, expectedText)
                     }
                 }
             }

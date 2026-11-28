@@ -60,6 +60,8 @@
         <package android:name="com.spotify.music" />
         <package android:name="com.google.android.apps.youtube.music" />
         <package android:name="com.google.android.youtube" />
+        <package android:name="com.android.vending" />
+        <package android:name="com.android.chrome" />
         <package android:name="com.google.android.deskclock" />
     </queries>
 

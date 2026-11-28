@@ -1,6 +1,7 @@
 package com.jarvis.app.data.ai
 
 import androidx.compose.runtime.Immutable
+import com.google.firebase.ai.type.Schema
 import com.jarvis.app.domain.model.FIREBASE_AI_MODELS
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -23,6 +24,13 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -103,6 +111,12 @@ sealed interface ByoStreamEvent {
     data class PartialText(val accumulated: String) : ByoStreamEvent
     data class Completed(val finalText: String) : ByoStreamEvent
 }
+
+data class ByoToolCall(
+    val id: String,
+    val name: String,
+    val argumentsJson: String
+)
 
 interface ProviderEndpoints {
     fun groqModelsUrl(): String
@@ -814,6 +828,10 @@ class ByoAiClient(
                         bodyText.contains("billing") ||
                         bodyText.contains("credit balance") ||
                         bodyText.contains("too low") -> KeyCheckStatus.QUOTA_EXCEEDED
+                    isToolChoiceMismatchError(statusCode, rawBodyText) ||
+                        isToolUnsupportedError(statusCode, rawBodyText) ||
+                        bodyText.contains("invalid_request_error") ||
+                        bodyText.contains("unsupported parameter") -> KeyCheckStatus.GENERATION_UNAVAILABLE
                     isGenerationProbe -> KeyCheckStatus.GENERATION_UNAVAILABLE
                     else -> KeyCheckStatus.INVALID_KEY
                 }
@@ -822,6 +840,26 @@ class ByoAiClient(
             isGenerationProbe -> KeyCheckStatus.GENERATION_UNAVAILABLE
             else -> KeyCheckStatus.INVALID_KEY
         }
+    }
+
+    internal fun isToolChoiceMismatchError(statusCode: Int, rawBody: String): Boolean {
+        if (statusCode != 400) return false
+        val lower = rawBody.lowercase()
+        return (lower.contains("tool choice") && lower.contains("none")) ||
+            lower.contains("called a tool") ||
+            lower.contains("tool_use_failed") ||
+            (lower.contains("tool_choice") && lower.contains("none"))
+    }
+
+    internal fun isToolUnsupportedError(statusCode: Int, rawBody: String): Boolean {
+        if (statusCode != 400) return false
+        val lower = rawBody.lowercase()
+        return lower.contains("does not support tools") ||
+            lower.contains("tools are not supported") ||
+            lower.contains("function calling is not") ||
+            lower.contains("tool_choice") ||
+            lower.contains("tool_use_failed") ||
+            lower.contains("unrecognized request argument supplied: tools")
     }
 
     internal fun sanitizeSecret(text: String, apiKey: String = ""): String {
@@ -1003,7 +1041,10 @@ class ByoAiClient(
         history: List<Pair<String, String>>,
         userMessage: String,
         stream: Boolean,
-        maxTokens: Int? = null
+        maxTokens: Int? = null,
+        tools: JSONArray? = null,
+        toolChoice: String? = null,
+        extraMessages: List<JSONObject> = emptyList()
     ): JSONObject {
         val messagesArr = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
@@ -1019,6 +1060,7 @@ class ByoAiClient(
                 }
             }
             put(JSONObject().put("role", "user").put("content", userMessage))
+            extraMessages.forEach { put(it) }
         }
         return JSONObject().apply {
             put("model", model)
@@ -1029,8 +1071,108 @@ class ByoAiClient(
             if (maxTokens != null) {
                 applyOpenAiTokenParameter(this, providerId, model, maxTokens)
             }
+            if (tools != null && tools.length() > 0) {
+                put("tools", tools)
+                put("tool_choice", toolChoice ?: "auto")
+            }
             put("stream", stream)
         }
+    }
+
+    internal fun openAiToolsFromSpecs(specs: List<ToolSpec>): JSONArray {
+        val arr = JSONArray()
+        for (spec in specs) {
+            val propsObj = JSONObject()
+            val requiredArr = JSONArray()
+            val optionalSet = spec.optionalParameters.toSet()
+            spec.parameters.forEach { (paramName, schema) ->
+                propsObj.put(paramName, schemaToOpenAiJson(schema))
+                if (paramName !in optionalSet) {
+                    requiredArr.put(paramName)
+                }
+            }
+            val paramsObj = JSONObject()
+                .put("type", "object")
+                .put("properties", propsObj)
+                .put("required", requiredArr)
+            val fnObj = JSONObject()
+                .put("name", spec.name)
+                .put("description", spec.description)
+                .put("parameters", paramsObj)
+            arr.put(
+                JSONObject()
+                    .put("type", "function")
+                    .put("function", fnObj)
+            )
+        }
+        return arr
+    }
+
+    private fun schemaToOpenAiJson(schema: Schema): JSONObject {
+        val obj = JSONObject()
+        val rawType = schema.type.lowercase()
+        val mappedType = when (rawType) {
+            "integer", "int", "int32", "int64" -> "integer"
+            "number", "float", "double" -> "number"
+            "boolean", "bool" -> "boolean"
+            "array" -> "array"
+            "object" -> "object"
+            else -> "string"
+        }
+        obj.put("type", mappedType)
+        schema.description?.takeIf { it.isNotBlank() }?.let { obj.put("description", it) }
+        val enumVals = schema.enum
+        if (!enumVals.isNullOrEmpty()) {
+            obj.put("enum", JSONArray(enumVals))
+        }
+        schema.items?.let { itemSchema ->
+            obj.put("items", schemaToOpenAiJson(itemSchema))
+        }
+        val nestedProps = schema.properties
+        if (!nestedProps.isNullOrEmpty()) {
+            val childProps = JSONObject()
+            nestedProps.forEach { (k, v) -> childProps.put(k, schemaToOpenAiJson(v)) }
+            obj.put("properties", childProps)
+        }
+        return obj
+    }
+
+    internal fun parseJsonArgsObject(argsJson: String): Map<String, JsonElement> {
+        val trimmed = argsJson.trim()
+        if (trimmed.isEmpty()) return emptyMap()
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyMap()
+        val map = linkedMapOf<String, JsonElement>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = orgJsonValueToKotlinJson(obj.opt(k))
+        }
+        return map
+    }
+
+    private fun orgJsonValueToKotlinJson(value: Any?): JsonElement = when (value) {
+        null, JSONObject.NULL -> JsonNull
+        is Boolean -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is String -> JsonPrimitive(value)
+        is JSONObject -> buildJsonObject {
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                put(k, orgJsonValueToKotlinJson(value.opt(k)))
+            }
+        }
+        is JSONArray -> buildJsonArray {
+            for (i in 0 until value.length()) {
+                add(orgJsonValueToKotlinJson(value.opt(i)))
+            }
+        }
+        else -> JsonPrimitive(value.toString())
+    }
+
+    private fun buildPlainChatGuardPrompt(systemPrompt: String): String {
+        val guard = "IMPORTANT: Tools are unavailable in this turn. Answer directly in plain text only and do NOT emit any tool or function calls."
+        return if (systemPrompt.contains(guard)) systemPrompt else "$systemPrompt\n\n$guard".trim()
     }
 
     suspend fun chatOpenAiCompatible(
@@ -1045,17 +1187,17 @@ class ByoAiClient(
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider(providerId, model)
         val endpoint = openAiChatEndpointFor(providerId)
-        val body = buildOpenAiMessagesPayload(
-            providerId = providerId,
-            model = validatedModel,
-            systemPrompt = systemPrompt,
-            history = history,
-            userMessage = userMessage,
-            stream = false,
-            maxTokens = maxTokens
-        )
 
-        val resp = try {
+        suspend fun postChat(prompt: String): HttpResponse = try {
+            val body = buildOpenAiMessagesPayload(
+                providerId = providerId,
+                model = validatedModel,
+                systemPrompt = prompt,
+                history = history,
+                userMessage = userMessage,
+                stream = false,
+                maxTokens = maxTokens
+            )
             client.post(endpoint) {
                 header("Authorization", "Bearer $cleanKey")
                 contentType(ContentType.Application.Json)
@@ -1068,7 +1210,16 @@ class ByoAiClient(
             throw IllegalStateException("Network error while contacting $providerId.")
         }
 
-        val rawBody = runCatching { resp.bodyAsText() }.getOrDefault("")
+        var resp = postChat(systemPrompt)
+        var rawBody = runCatching { resp.bodyAsText() }.getOrDefault("")
+        if (!resp.status.isSuccess() && isToolChoiceMismatchError(resp.status.value, rawBody)) {
+            resp = postChat(buildPlainChatGuardPrompt(systemPrompt))
+            rawBody = runCatching { resp.bodyAsText() }.getOrDefault("")
+            if (!resp.status.isSuccess() && isToolChoiceMismatchError(resp.status.value, rawBody)) {
+                recordUsage(providerId, "Tool choice fallback")
+                return@withContext "I can answer that in chat, or switch to a tool-enabled model to run actions directly on your device."
+            }
+        }
         if (!resp.status.isSuccess()) {
             val (status, message) = buildChatHttpErrorMessage(providerId, resp.status.value, rawBody, cleanKey)
             recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
@@ -1091,101 +1242,418 @@ class ByoAiClient(
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider(providerId, model)
         val endpoint = openAiChatEndpointFor(providerId)
-        val body = buildOpenAiMessagesPayload(
-            providerId = providerId,
-            model = validatedModel,
-            systemPrompt = systemPrompt,
-            history = history,
-            userMessage = userMessage,
-            stream = true,
-            maxTokens = maxTokens
-        )
 
-        try {
-            client.preparePost(endpoint) {
-                header("Authorization", "Bearer $cleanKey")
-                contentType(ContentType.Application.Json)
-                setBody(body.toString())
-            }.execute { resp ->
-                if (!resp.status.isSuccess()) {
-                    val rawErr = runCatching { resp.bodyAsText() }.getOrDefault("")
-                    val (status, msg) = buildChatHttpErrorMessage(providerId, resp.status.value, rawErr, cleanKey)
-                    recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
-                    throw IllegalStateException(msg)
+        var retriedPlainText = false
+        var activePrompt = systemPrompt
+
+        while (true) {
+            val body = buildOpenAiMessagesPayload(
+                providerId = providerId,
+                model = validatedModel,
+                systemPrompt = activePrompt,
+                history = history,
+                userMessage = userMessage,
+                stream = true,
+                maxTokens = maxTokens
+            )
+            var shouldRetryWithoutTools = false
+            try {
+                client.preparePost(endpoint) {
+                    header("Authorization", "Bearer $cleanKey")
+                    contentType(ContentType.Application.Json)
+                    setBody(body.toString())
+                }.execute { resp ->
+                    if (!resp.status.isSuccess()) {
+                        val rawErr = runCatching { resp.bodyAsText() }.getOrDefault("")
+                        if (isToolChoiceMismatchError(resp.status.value, rawErr)) {
+                            if (!retriedPlainText) {
+                                retriedPlainText = true
+                                shouldRetryWithoutTools = true
+                                activePrompt = buildPlainChatGuardPrompt(systemPrompt)
+                                return@execute
+                            }
+                            recordUsage(providerId, "Tool choice fallback")
+                            emit(ByoStreamEvent.Completed("Tools are not enabled for this chat-only turn. Please rephrase or enable a tool-supported model."))
+                            return@execute
+                        }
+                        val (status, msg) = buildChatHttpErrorMessage(providerId, resp.status.value, rawErr, cleanKey)
+                        recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+                        throw IllegalStateException(msg)
+                    }
+
+                    val parsed = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
+                        emit(ByoStreamEvent.PartialText(partial))
+                    }
+                    recordUsage(providerId, "OK")
+                    val fallbackText = if (parsed.toolCalls.isNotEmpty() && parsed.text.isBlank()) {
+                        "I couldn't run tool actions in plain chat mode. Switch to a tool-supported model or ask a direct question."
+                    } else {
+                        parsed.text.ifBlank { "No text returned." }
+                    }
+                    emit(ByoStreamEvent.Completed(fallbackText))
                 }
-
-                val isEventStream = resp.contentType()?.match(ContentType.Text.EventStream) == true
-                val channel = resp.bodyAsChannel()
-                val rawBuffer = StringBuilder()
-                val accumulated = StringBuilder()
-                var detectedPlainJson = false
-
-                while (true) {
-                    val line = channel.readUTF8Line() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty()) continue
-
-                    if (!isEventStream && !detectedPlainJson && accumulated.isEmpty() && trimmed.startsWith("{")) {
-                        detectedPlainJson = true
-                    }
-                    if (detectedPlainJson) {
-                        rawBuffer.append(line).append('\n')
-                        continue
-                    }
-
-                    val dataPayload = when {
-                        trimmed.startsWith("data:") -> trimmed.removePrefix("data:").trim()
-                        trimmed.startsWith("{") -> trimmed
-                        else -> continue
-                    }
-                    if (dataPayload == "[DONE]") break
-                    if (!dataPayload.startsWith("{")) continue
-
-                    val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
-                    val errObj = chunkJson.optJSONObject("error")
-                    if (errObj != null) {
-                        val errMsg = sanitizeSecret(errObj.optString("message").ifBlank { "$providerId stream error." }, cleanKey)
-                        throw IllegalStateException(errMsg)
-                    }
-                    val choices = chunkJson.optJSONArray("choices") ?: continue
-                    val choice0 = choices.optJSONObject(0) ?: continue
-                    val deltaText = choice0.optJSONObject("delta")?.optString("content").orEmpty()
-                    val fullMsgText = choice0.optJSONObject("message")?.optString("content").orEmpty()
-                    val addition = deltaText.ifEmpty { if (accumulated.isEmpty()) fullMsgText else "" }
-                    if (addition.isNotEmpty()) {
-                        accumulated.append(addition)
-                        emit(ByoStreamEvent.PartialText(accumulated.toString()))
-                    }
-                }
-
-                val finalText = if (detectedPlainJson) {
-                    extractOpenAiChoiceText(rawBuffer.toString())
-                } else {
-                    accumulated.toString().trim()
-                }
-                recordUsage(providerId, "OK")
-                emit(ByoStreamEvent.Completed(finalText.ifBlank { "No text returned." }))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (_: Exception) {
+                recordUsage(providerId, "Network error")
+                throw IllegalStateException("Network error while contacting $providerId.")
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: IllegalStateException) {
-            throw e
-        } catch (e: IllegalArgumentException) {
-            throw e
-        } catch (_: Exception) {
-            recordUsage(providerId, "Network error")
-            throw IllegalStateException("Network error while contacting $providerId.")
+            if (!shouldRetryWithoutTools) break
         }
     }.flowOn(Dispatchers.IO)
 
+    fun streamOpenAiCompatibleWithTools(
+        providerId: String,
+        apiKey: String,
+        model: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userMessage: String,
+        toolSpecs: List<ToolSpec>,
+        executeTool: suspend (name: String, args: Map<String, JsonElement>) -> ToolCallExecutionResult,
+        toolLabel: (String) -> String = { it },
+        maxTokens: Int? = null
+    ): Flow<AiStreamEvent> = flow {
+        val cleanKey = apiKey.trim()
+        val validatedModel = validateModelForProvider(providerId, model)
+        val endpoint = openAiChatEndpointFor(providerId)
+        val openAiTools = openAiToolsFromSpecs(toolSpecs)
+        val extraMessages = mutableListOf<JSONObject>()
+        val totalText = StringBuilder()
+        var toolsExecutedCount = 0
+        var lastToolSummary = ""
+        val maxRounds = 4
+
+        for (round in 0 until maxRounds) {
+            val payload = buildOpenAiMessagesPayload(
+                providerId = providerId,
+                model = validatedModel,
+                systemPrompt = systemPrompt,
+                history = history,
+                userMessage = userMessage,
+                stream = true,
+                maxTokens = maxTokens,
+                tools = openAiTools.takeIf { it.length() > 0 },
+                toolChoice = "auto".takeIf { openAiTools.length() > 0 },
+                extraMessages = extraMessages
+            )
+
+            var fallbackToPlainChat = false
+            var roundResult: OpenAiRoundParse? = null
+
+            try {
+                client.preparePost(endpoint) {
+                    header("Authorization", "Bearer $cleanKey")
+                    contentType(ContentType.Application.Json)
+                    setBody(payload.toString())
+                }.execute { resp ->
+                    if (!resp.status.isSuccess()) {
+                        val rawErr = runCatching { resp.bodyAsText() }.getOrDefault("")
+                        if (round == 0 && (isToolUnsupportedError(resp.status.value, rawErr) || isToolChoiceMismatchError(resp.status.value, rawErr))) {
+                            fallbackToPlainChat = true
+                            return@execute
+                        }
+                        val (status, msg) = buildChatHttpErrorMessage(providerId, resp.status.value, rawErr, cleanKey)
+                        recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+                        throw IllegalStateException(msg)
+                    }
+                    roundResult = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
+                        val combined = if (totalText.isEmpty()) partial else "${totalText}\n$partial"
+                        emit(AiStreamEvent.PartialText(combined))
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (_: Exception) {
+                recordUsage(providerId, "Network error")
+                throw IllegalStateException("Network error while contacting $providerId.")
+            }
+
+            if (fallbackToPlainChat) {
+                var plainCompleted = ""
+                streamOpenAiCompatible(
+                    providerId = providerId,
+                    apiKey = cleanKey,
+                    model = validatedModel,
+                    systemPrompt = buildPlainChatGuardPrompt(systemPrompt),
+                    history = history,
+                    userMessage = userMessage,
+                    maxTokens = maxTokens
+                ).collect { evt ->
+                    when (evt) {
+                        is ByoStreamEvent.PartialText -> emit(AiStreamEvent.PartialText(evt.accumulated))
+                        is ByoStreamEvent.Completed -> plainCompleted = evt.finalText
+                    }
+                }
+                emit(AiStreamEvent.Completed(plainCompleted.ifBlank { "I couldn't generate a response for that right now." }))
+                return@flow
+            }
+
+            val parsed = roundResult ?: break
+            if (parsed.text.isNotBlank()) {
+                if (totalText.isNotEmpty()) totalText.append('\n')
+                totalText.append(parsed.text)
+            }
+
+            if (parsed.toolCalls.isEmpty()) {
+                recordUsage(providerId, "OK")
+                val fallback = if (toolsExecutedCount > 0 && lastToolSummary.isNotBlank()) {
+                    lastToolSummary
+                } else {
+                    "I couldn't generate a complete answer for that right now."
+                }
+                emit(AiStreamEvent.Completed(totalText.toString().trim().ifBlank { fallback }))
+                return@flow
+            }
+
+            // Record assistant tool_calls turn cleanly in OpenAI message history
+            val toolCallsArr = JSONArray()
+            parsed.toolCalls.forEach { tc ->
+                toolCallsArr.put(
+                    JSONObject()
+                        .put("id", tc.id)
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject()
+                                .put("name", tc.name)
+                                .put("arguments", tc.argumentsJson.ifBlank { "{}" })
+                        )
+                )
+            }
+            extraMessages.add(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", parsed.text.ifBlank { JSONObject.NULL })
+                    .put("tool_calls", toolCallsArr)
+            )
+
+            for (tc in parsed.toolCalls) {
+                emit(AiStreamEvent.ToolStarted(tc.name, toolLabel(tc.name)))
+                val argsMap = parseJsonArgsObject(tc.argumentsJson)
+                val execResult = executeTool(tc.name, argsMap)
+                toolsExecutedCount += 1
+                if (execResult.summary.isNotBlank()) {
+                    lastToolSummary = execResult.summary
+                }
+                emit(AiStreamEvent.ToolFinished(tc.name, execResult.ok, execResult.summary))
+
+                val contentJson = JSONObject()
+                    .put("ok", execResult.ok)
+                    .put("summary", execResult.summary)
+                execResult.payload.forEach { (k, v) ->
+                    contentJson.put(k, (v as? JsonPrimitive)?.content ?: v.toString())
+                }
+                extraMessages.add(
+                    JSONObject()
+                        .put("role", "tool")
+                        .put("tool_call_id", tc.id)
+                        .put("name", tc.name)
+                        .put("content", contentJson.toString())
+                )
+            }
+        }
+
+        // Final summary round with NO tools declared (tools = null) so tool_choice=none cannot misfire.
+        extraMessages.add(
+            JSONObject()
+                .put("role", "user")
+                .put("content", "Summarize what you completed and found cleanly in plain text without calling more tools.")
+        )
+        val summaryPayload = buildOpenAiMessagesPayload(
+            providerId = providerId,
+            model = validatedModel,
+            systemPrompt = buildPlainChatGuardPrompt(systemPrompt),
+            history = history,
+            userMessage = userMessage,
+            stream = true,
+            maxTokens = maxTokens,
+            tools = null,
+            toolChoice = null,
+            extraMessages = extraMessages
+        )
+        runCatching {
+            client.preparePost(endpoint) {
+                header("Authorization", "Bearer $cleanKey")
+                contentType(ContentType.Application.Json)
+                setBody(summaryPayload.toString())
+            }.execute { resp ->
+                if (resp.status.isSuccess()) {
+                    val summaryParsed = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
+                        val combined = if (totalText.isEmpty()) partial else "${totalText}\n$partial"
+                        emit(AiStreamEvent.PartialText(combined))
+                    }
+                    if (summaryParsed.text.isNotBlank()) {
+                        if (totalText.isNotEmpty()) totalText.append('\n')
+                        totalText.append(summaryParsed.text)
+                    }
+                }
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+        }
+        recordUsage(providerId, "OK")
+        val finalFallback = lastToolSummary.ifBlank {
+            "I reached the tool step limit before finishing. Please try a shorter request."
+        }
+        emit(AiStreamEvent.Completed(totalText.toString().trim().ifBlank { finalFallback }))
+    }.flowOn(Dispatchers.IO)
+
+    private data class OpenAiRoundParse(
+        val text: String,
+        val toolCalls: List<ByoToolCall>
+    )
+
+    private class PendingToolCallBuilder(
+        var id: String = "",
+        val name: StringBuilder = StringBuilder(),
+        val args: StringBuilder = StringBuilder()
+    )
+
+    private suspend fun consumeOpenAiStreamOrJson(
+        resp: HttpResponse,
+        providerId: String,
+        cleanKey: String,
+        onPartialText: suspend (String) -> Unit
+    ): OpenAiRoundParse {
+        val isEventStream = resp.contentType()?.match(ContentType.Text.EventStream) == true
+        val channel = resp.bodyAsChannel()
+        val rawBuffer = StringBuilder()
+        val accumulated = StringBuilder()
+        val pendingToolCalls = linkedMapOf<Int, PendingToolCallBuilder>()
+        var detectedPlainJson = false
+
+        while (true) {
+            val line = channel.readUTF8Line() ?: break
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+
+            if (!isEventStream && !detectedPlainJson && accumulated.isEmpty() && pendingToolCalls.isEmpty() && trimmed.startsWith("{")) {
+                detectedPlainJson = true
+            }
+            if (detectedPlainJson) {
+                rawBuffer.append(line).append('\n')
+                continue
+            }
+
+            val dataPayload = when {
+                trimmed.startsWith("data:") -> trimmed.removePrefix("data:").trim()
+                trimmed.startsWith("{") -> trimmed
+                else -> continue
+            }
+            if (dataPayload == "[DONE]") break
+            if (!dataPayload.startsWith("{")) continue
+
+            val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
+            val errObj = chunkJson.optJSONObject("error")
+            if (errObj != null) {
+                val errMsg = sanitizeSecret(errObj.optString("message").ifBlank { "$providerId stream error." }, cleanKey)
+                throw IllegalStateException(errMsg)
+            }
+            val choices = chunkJson.optJSONArray("choices") ?: continue
+            val choice0 = choices.optJSONObject(0) ?: continue
+            val delta = choice0.optJSONObject("delta")
+            val fullMsg = choice0.optJSONObject("message")
+
+            val deltaText = delta?.optString("content")?.takeUnless { it == "null" }.orEmpty()
+            val fullMsgText = fullMsg?.optString("content")?.takeUnless { it == "null" }.orEmpty()
+            val addition = deltaText.ifEmpty { if (accumulated.isEmpty()) fullMsgText else "" }
+            if (addition.isNotEmpty()) {
+                accumulated.append(addition)
+                onPartialText(accumulated.toString())
+            }
+
+            val deltaTools = delta?.optJSONArray("tool_calls")
+            if (deltaTools != null) {
+                for (i in 0 until deltaTools.length()) {
+                    val tcObj = deltaTools.optJSONObject(i) ?: continue
+                    val index = tcObj.optInt("index", i)
+                    val builder = pendingToolCalls.getOrPut(index) { PendingToolCallBuilder() }
+                    val tcId = tcObj.optString("id").takeIf { it.isNotBlank() && it != "null" }
+                    if (tcId != null) builder.id = tcId
+                    val fn = tcObj.optJSONObject("function")
+                    if (fn != null) {
+                        val fnName = fn.optString("name").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                        if (fnName.isNotEmpty()) builder.name.append(fnName)
+                        val fnArgs = fn.optString("arguments").takeIf { it != "null" }.orEmpty()
+                        if (fnArgs.isNotEmpty()) builder.args.append(fnArgs)
+                    }
+                }
+            }
+            val fullMsgTools = fullMsg?.optJSONArray("tool_calls")
+            if (fullMsgTools != null && pendingToolCalls.isEmpty()) {
+                extractOpenAiToolCallsFromArray(fullMsgTools).forEachIndexed { idx, tc ->
+                    pendingToolCalls[idx] = PendingToolCallBuilder(
+                        id = tc.id,
+                        name = StringBuilder(tc.name),
+                        args = StringBuilder(tc.argumentsJson)
+                    )
+                }
+            }
+        }
+
+        if (detectedPlainJson) {
+            val raw = rawBuffer.toString()
+            return OpenAiRoundParse(
+                text = extractOpenAiChoiceText(raw),
+                toolCalls = extractOpenAiChoiceToolCalls(raw)
+            )
+        }
+        val finalizedCalls = pendingToolCalls.entries
+            .sortedBy { it.key }
+            .mapNotNull { (idx, b) ->
+                val name = b.name.toString().trim()
+                if (name.isEmpty()) null
+                else ByoToolCall(
+                    id = b.id.ifBlank { "call_$idx" },
+                    name = name,
+                    argumentsJson = b.args.toString().ifBlank { "{}" }
+                )
+            }
+        return OpenAiRoundParse(
+            text = accumulated.toString().trim(),
+            toolCalls = finalizedCalls
+        )
+    }
+
     private fun extractOpenAiChoiceText(rawJson: String): String {
         val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ""
-        return json.optJSONArray("choices")
+        val content = json.optJSONArray("choices")
             ?.optJSONObject(0)
             ?.optJSONObject("message")
-            ?.optString("content")
-            ?.trim()
-            .orEmpty()
+            ?.opt("content")
+        return if (content == null || content == JSONObject.NULL) "" else content.toString().trim()
+    }
+
+    private fun extractOpenAiChoiceToolCalls(rawJson: String): List<ByoToolCall> {
+        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val arr = json.optJSONArray("choices")
+            ?.optJSONObject(0)
+            ?.optJSONObject("message")
+            ?.optJSONArray("tool_calls") ?: return emptyList()
+        return extractOpenAiToolCallsFromArray(arr)
+    }
+
+    private fun extractOpenAiToolCallsFromArray(arr: JSONArray): List<ByoToolCall> {
+        val calls = mutableListOf<ByoToolCall>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fn = item.optJSONObject("function") ?: continue
+            val name = fn.optString("name").trim()
+            if (name.isEmpty()) continue
+            val id = item.optString("id").ifBlank { "call_$i" }
+            val args = fn.optString("arguments").ifBlank { "{}" }
+            calls.add(ByoToolCall(id = id, name = name, argumentsJson = args))
+        }
+        return calls
     }
 
     private fun buildAnthropicMessagesPayload(

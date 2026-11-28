@@ -32,14 +32,16 @@ enum class LocalTaskAction(
     FIND_UI_ELEMENT("find_ui_element", isUiChanging = false, isIdempotent = true, DeviceActionId.UI_FIND),
     CLICK_UI_ELEMENT("click_ui_element", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_CLICK),
     TYPE_TEXT("type_text", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_TYPE_TEXT),
-    SCROLL_UI("scroll_ui", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_SCROLL);
+    SCROLL_UI("scroll_ui", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_SCROLL),
+    APP_SEARCH("app_search", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_TYPE_TEXT),
+    CLICK_RESULT("click_ui_result", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_CLICK);
 
     fun toPlannedTaskAction(): PlannedTaskAction = when (this) {
         OPEN_APP -> PlannedTaskAction.OPEN_APP
         WAIT_FOR_APP, VERIFY_FOREGROUND_APP, READ_SCREEN -> PlannedTaskAction.READ_SCREEN
         FIND_UI_ELEMENT -> PlannedTaskAction.FIND_UI_ELEMENT
-        CLICK_UI_ELEMENT, OPEN_SETTINGS, NAVIGATE -> PlannedTaskAction.CLICK_UI_ELEMENT
-        TYPE_TEXT -> PlannedTaskAction.TYPE_TEXT
+        CLICK_UI_ELEMENT, CLICK_RESULT, OPEN_SETTINGS, NAVIGATE -> PlannedTaskAction.CLICK_UI_ELEMENT
+        TYPE_TEXT, APP_SEARCH -> PlannedTaskAction.TYPE_TEXT
         SCROLL_UI -> PlannedTaskAction.SCROLL_UI
         ADJUST_VOLUME, VERIFY_VOLUME, SET_FLASHLIGHT, VERIFY_FLASHLIGHT, SET_DND, MEDIA_CONTROL ->
             PlannedTaskAction.READ_SCREEN
@@ -130,6 +132,7 @@ class LocalDeviceTaskPlanner(
 
     private sealed interface ClauseParse {
         data class Step(val draft: DraftLocalStep) : ClauseParse
+        data class Steps(val drafts: List<DraftLocalStep>) : ClauseParse
         data class Clarification(val question: String, val reason: String) : ClauseParse
         data class Restricted(
             val capability: DeviceActionId,
@@ -201,6 +204,22 @@ class LocalDeviceTaskPlanner(
                 ClauseParse.Unrecognized -> {
                     return LocalTaskPlanResult.NotApplicable
                 }
+                is ClauseParse.Steps -> {
+                    for (step in parsed.drafts) {
+                        when (step.action) {
+                            LocalTaskAction.OPEN_APP -> {
+                                val appName = step.args["name"].orEmpty()
+                                lastAppQuery = appName
+                                lastAppTarget = step.expectedPackage.takeIf { it.isNotBlank() }?.let {
+                                    ResolvedAppInfo(it, step.expectedAppLabel.ifBlank { appName })
+                                }
+                                lastDeviceAction = step.action
+                            }
+                            else -> lastDeviceAction = step.action
+                        }
+                        drafts.add(step)
+                    }
+                }
                 is ClauseParse.Step -> {
                     val step = parsed.draft
                     when (step.action) {
@@ -234,9 +253,12 @@ class LocalDeviceTaskPlanner(
         }
 
         // Allow single-step explicit "open app X and verify" (splits into 2+ drafts) or multi-step plans (>= 2 drafts),
-        // or standalone explicit wait/verify/close/switch commands; let single basic commands stay fast in LocalDeviceCommandEngine
+        // or standalone explicit wait/verify/close/switch/search/click-result commands; let single basic commands stay fast in LocalDeviceCommandEngine
         // unless they explicitly expand or need capability gating.
-        if (drafts.size < 2 && clauses.size < 2 && !isCloseOrSwitchCommand(trimmed)) {
+        val hasAppInteractionAction = drafts.any {
+            it.action == LocalTaskAction.APP_SEARCH || it.action == LocalTaskAction.CLICK_RESULT
+        }
+        if (drafts.size < 2 && clauses.size < 2 && !isCloseOrSwitchCommand(trimmed) && !hasAppInteractionAction) {
             return LocalTaskPlanResult.NotApplicable
         }
 
@@ -316,7 +338,10 @@ class LocalDeviceTaskPlanner(
                     val nav = step.args["action"].orEmpty()
                     if (nav == "home" || nav == "recents") expectedFinalPkg = ""
                 }
-                LocalTaskAction.WAIT_FOR_APP, LocalTaskAction.VERIFY_FOREGROUND_APP -> {
+                LocalTaskAction.WAIT_FOR_APP,
+                LocalTaskAction.VERIFY_FOREGROUND_APP,
+                LocalTaskAction.APP_SEARCH,
+                LocalTaskAction.CLICK_RESULT -> {
                     if (step.expectedPackage.isNotBlank()) expectedFinalPkg = step.expectedPackage
                 }
                 else -> Unit
@@ -655,6 +680,10 @@ class LocalDeviceTaskPlanner(
             return mapDirectToolCallToDraft(direct)
         }
 
+        // 6b. Real app search / play / Chrome URL navigation / click first result
+        parseClickResultClause(cleaned, lower, lastAppTarget)?.let { return it }
+        parseAppInteractionClause(cleaned, lower, lastAppTarget, lastAppQuery)?.let { return it }
+
         // 7. Read visible screen (English, Hinglish, Hindi, Marathi)
         if (Regex("^(?:read|inspect|scan|check) (?:the )?(?:active |current |visible )?(?:screen|content|visible content)$").matches(lower) ||
             Regex("^screen (?:padho|read karo|batao|dikhao)$").matches(lower) ||
@@ -826,6 +855,229 @@ class LocalDeviceTaskPlanner(
             description = "Enter text (${textVal.length} chars) into \"$fieldTarget\"",
             args = args
         )
+    }
+
+    private fun parseClickResultClause(
+        cleaned: String,
+        lower: String,
+        lastAppTarget: ResolvedAppInfo?
+    ): ClauseParse? {
+        val ordinalMatch = Regex(
+            "^(?:click|tap|open|play|select)(?: on)? (?:the )?(first|1st|second|2nd|third|3rd|top) (?:search )?(?:result|video|song|app|link|item)$"
+        ).find(lower)
+            ?: Regex("^(?:पहला|पहिला|पहिले|first) (?:रिजल्ट|वीडियो|व्हिडिओ|result|video) (?:खोलो|चलाओ|प्ले करो|क्लिक करो|उघड|उघडा|चालव|चालवा|kholo|chalao|play karo)$")
+                .find(cleaned)?.let { null }
+        val isDevanagariFirst = Regex(
+            "^(?:पहला|पहिला|पहिले|first) (?:रिजल्ट|वीडियो|व्हिडिओ|result|video) (?:खोलो|चलाओ|प्ले करो|क्लिक करो|उघड|उघडा|चालव|चालवा|kholo|chalao|play karo)$",
+            RegexOption.IGNORE_CASE
+        ).matches(cleaned)
+        if (ordinalMatch == null && !isDevanagariFirst) return null
+
+        val ordToken = ordinalMatch?.groupValues?.getOrNull(1).orEmpty()
+        val position = when (ordToken) {
+            "second", "2nd" -> 2
+            "third", "3rd" -> 3
+            else -> 1
+        }
+        val expectedPkg = lastAppTarget?.packageName.orEmpty()
+        return ClauseParse.Step(
+            DraftLocalStep(
+                action = LocalTaskAction.CLICK_RESULT,
+                description = "Tap result #$position",
+                args = buildMap {
+                    put("position", position.toString())
+                    if (expectedPkg.isNotBlank()) put("expected_package", expectedPkg)
+                },
+                expectedPackage = expectedPkg,
+                expectedAppLabel = lastAppTarget?.label.orEmpty()
+            )
+        )
+    }
+
+    private fun parseAppInteractionClause(
+        cleaned: String,
+        lower: String,
+        lastAppTarget: ResolvedAppInfo?,
+        lastAppQuery: String
+    ): ClauseParse? {
+        fun resolveKnownInteractiveApp(rawApp: String): ResolvedAppInfo? {
+            val cleanName = DirectCommandMatcher.normalizeAppTarget(rawApp).trim()
+            if (cleanName.isBlank()) return null
+            appResolver(cleanName)?.let { return it }
+            val l = cleanName.lowercase(Locale.ROOT)
+            return when {
+                l == "youtube" || l == "yt" -> ResolvedAppInfo("com.google.android.youtube", "YouTube")
+                l == "play store" || l == "google play" || l == "google play store" || l == "playstore" ->
+                    ResolvedAppInfo("com.android.vending", "Google Play Store")
+                l == "chrome" || l == "google chrome" || l == "browser" ->
+                    ResolvedAppInfo("com.android.chrome", "Chrome")
+                l == "youtube music" -> ResolvedAppInfo("com.google.android.apps.youtube.music", "YouTube Music")
+                l == "spotify" -> ResolvedAppInfo("com.spotify.music", "Spotify")
+                else -> null
+            }
+        }
+
+        fun buildAppSearchSteps(
+            targetApp: ResolvedAppInfo?,
+            fallbackAppName: String,
+            query: String,
+            includeOpenApp: Boolean,
+            playFirstResult: Boolean,
+            isUrlNavigation: Boolean = false
+        ): ClauseParse {
+            val cleanQuery = query.trim().trim('"', '\'').trim()
+            val resolvedInfo = targetApp ?: resolveKnownInteractiveApp(fallbackAppName)
+            val appPkg = resolvedInfo?.packageName.orEmpty()
+            val appLabel = resolvedInfo?.label?.ifBlank { fallbackAppName } ?: fallbackAppName.ifBlank { "current app" }
+            val drafts = mutableListOf<DraftLocalStep>()
+            if (includeOpenApp && fallbackAppName.isNotBlank()) {
+                drafts.add(
+                    DraftLocalStep(
+                        action = LocalTaskAction.OPEN_APP,
+                        description = "Open $appLabel",
+                        args = mapOf("name" to (resolvedInfo?.label ?: fallbackAppName)),
+                        expectedPackage = appPkg,
+                        expectedAppLabel = appLabel
+                    )
+                )
+            }
+            drafts.add(
+                DraftLocalStep(
+                    action = LocalTaskAction.APP_SEARCH,
+                    description = if (isUrlNavigation) {
+                        "Navigate in $appLabel to \"$cleanQuery\""
+                    } else {
+                        "Search \"$cleanQuery\" in $appLabel"
+                    },
+                    args = buildMap {
+                        put("query", cleanQuery)
+                        put("submit", "true")
+                        put("is_url", isUrlNavigation.toString())
+                        if (appLabel.isNotBlank()) put("app_name", appLabel)
+                        if (appPkg.isNotBlank()) put("expected_package", appPkg)
+                    },
+                    expectedPackage = appPkg,
+                    expectedAppLabel = appLabel
+                )
+            )
+            if (playFirstResult) {
+                drafts.add(
+                    DraftLocalStep(
+                        action = LocalTaskAction.CLICK_RESULT,
+                        description = "Play top result for \"$cleanQuery\" in $appLabel",
+                        args = buildMap {
+                            put("query", cleanQuery)
+                            put("position", "1")
+                            if (appPkg.isNotBlank()) put("expected_package", appPkg)
+                        },
+                        expectedPackage = appPkg,
+                        expectedAppLabel = appLabel
+                    )
+                )
+            }
+            return if (drafts.size == 1) ClauseParse.Step(drafts.first()) else ClauseParse.Steps(drafts)
+        }
+
+        // Case 1: Explicit app + action in a single clause:
+        // "search <q> on YouTube", "search <q> on Play Store", "search <q> in Chrome"
+        val appSearchMatch = Regex(
+            "^(?:search(?: for)?|find|look up) (.+?) (?:on|in) (youtube|play ?store|google play(?: store)?|chrome|google chrome|spotify|youtube music)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (appSearchMatch != null) {
+            val q = appSearchMatch.groupValues[1]
+            val app = appSearchMatch.groupValues[2]
+            return buildAppSearchSteps(null, app, q, includeOpenApp = true, playFirstResult = false)
+        }
+
+        // "play <q> on YouTube"
+        val playOnYt = Regex(
+            "^(?:play|watch) (.+?) (?:on|in) (youtube)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (playOnYt != null) {
+            return buildAppSearchSteps(null, "YouTube", playOnYt.groupValues[1], includeOpenApp = true, playFirstResult = true)
+        }
+
+        // "open <url> in Chrome" / "go to <url> in Chrome"
+        val chromeUrlMatch = Regex(
+            "^(?:open|go to|navigate to|visit|browse) (.+?) (?:in|on) (chrome|google chrome|browser)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (chromeUrlMatch != null) {
+            val target = chromeUrlMatch.groupValues[1].trim()
+            val looksUrl = target.contains('.') || target.startsWith("http", ignoreCase = true)
+            return buildAppSearchSteps(null, "Chrome", target, includeOpenApp = true, playFirstResult = false, isUrlNavigation = looksUrl)
+        }
+
+        // Hinglish/Hindi/Marathi single clause: "YouTube pe <q> search karo", "Play Store pe <q> search karo", "Chrome me <url> kholo"
+        val indicAppSearch = Regex(
+            "^(youtube|play ?store|google play|chrome|यूट्यूब|प्ले स्टोर|क्रोम) (?:pe|par|me|mein|पर|में|वर|मध्ये) (.+?) (?:search karo|search kar|play karo|play kar|chalao|kholo|सर्च करो|सर्च करें|चलाओ|प्ले करो|खोलो|शोध|शोधा|उघड|उघडा|चालव|चालवा)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (indicAppSearch != null) {
+            val app = indicAppSearch.groupValues[1]
+            val q = indicAppSearch.groupValues[2]
+            val wantsPlay = lower.contains("play") || lower.contains("chalao") || cleaned.contains("चलाओ") || cleaned.contains("प्ले") || cleaned.contains("चालव")
+            val isUrl = (app.equals("chrome", true) || app == "क्रोम") && (q.contains('.') || q.startsWith("http", true))
+            return buildAppSearchSteps(null, app, q, includeOpenApp = true, playFirstResult = wantsPlay, isUrlNavigation = isUrl)
+        }
+
+        // Case 2: Subsequent clause after "open YouTube and ...":
+        // e.g. "search <q>", "play <q>", "go to <url>", "<q> search karo", "<q> play karo"
+        if (lastAppTarget != null || lastAppQuery.isNotBlank()) {
+            val resolvedCtx = lastAppTarget ?: resolveKnownInteractiveApp(lastAppQuery)
+            val ctxAppName = resolvedCtx?.label ?: lastAppQuery
+
+            val bareSearch = Regex(
+                "^(?:search(?: for)?|find|look up) (.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (bareSearch != null) {
+                val q = bareSearch.groupValues[1].trim()
+                if (q.isNotBlank() && q.lowercase(Locale.ROOT) !in setOf("element", "button", "field", "item", "it", "that")) {
+                    return buildAppSearchSteps(resolvedCtx, ctxAppName, q, includeOpenApp = false, playFirstResult = false)
+                }
+            }
+
+            val barePlay = Regex("^(?:play|watch) (.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+            if (barePlay != null) {
+                val q = barePlay.groupValues[1].trim()
+                val isYt = resolvedCtx?.packageName == "com.google.android.youtube" ||
+                    ctxAppName.equals("YouTube", ignoreCase = true)
+                if (q.isNotBlank() && q.lowercase(Locale.ROOT) !in setOf("music", "media", "song", "video", "it", "that")) {
+                    return buildAppSearchSteps(resolvedCtx, ctxAppName, q, includeOpenApp = false, playFirstResult = isYt)
+                }
+            }
+
+            val bareGoTo = Regex(
+                "^(?:go to|navigate to|visit|open website|open url|browse) (.+)$",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (bareGoTo != null) {
+                val target = bareGoTo.groupValues[1].trim()
+                if (target.isNotBlank()) {
+                    val looksUrl = target.contains('.') || target.startsWith("http", ignoreCase = true)
+                    return buildAppSearchSteps(resolvedCtx, ctxAppName, target, includeOpenApp = false, playFirstResult = false, isUrlNavigation = looksUrl)
+                }
+            }
+
+            val bareIndicSearch = Regex(
+                "^(.+?) (?:search karo|search kar|play karo|play kar|सर्च करो|सर्च करें|प्ले करो|चलाओ|शोध|शोधा)$",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (bareIndicSearch != null) {
+                val q = bareIndicSearch.groupValues[1].trim()
+                val isYt = resolvedCtx?.packageName == "com.google.android.youtube" ||
+                    ctxAppName.equals("YouTube", ignoreCase = true)
+                val wantsPlay = isYt && (lower.contains("play") || cleaned.contains("प्ले") || cleaned.contains("चलाओ"))
+                if (q.isNotBlank()) {
+                    return buildAppSearchSteps(resolvedCtx, ctxAppName, q, includeOpenApp = false, playFirstResult = wantsPlay)
+                }
+            }
+        }
+
+        return null
     }
 
     private fun parseClickClause(cleaned: String): DraftLocalStep? {

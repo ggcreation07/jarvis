@@ -6,11 +6,14 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.FunctionCallPart
+import com.google.firebase.ai.type.FunctionCallingConfig
 import com.google.firebase.ai.type.FunctionDeclaration
 import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.ToolConfig
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
@@ -21,6 +24,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+data class ToolSpec(
+    val name: String,
+    val description: String,
+    val parameters: Map<String, Schema>,
+    val optionalParameters: List<String> = emptyList()
+)
 
 data class ToolCallExecutionResult(
     val toolName: String,
@@ -62,20 +72,38 @@ open class FirebaseAiService {
         )
     }
 
+    internal fun buildToolSpecs(pcPaired: Boolean, tvPaired: Boolean): List<ToolSpec> =
+        buildToolSpecList(pcPaired, tvPaired)
+
     internal fun buildToolDeclarations(pcPaired: Boolean, tvPaired: Boolean): List<FunctionDeclaration> =
-        buildToolEntries(pcPaired, tvPaired).map { it.second }
+        buildToolSpecList(pcPaired, tvPaired).map { spec ->
+            FunctionDeclaration(spec.name, spec.description, spec.parameters, spec.optionalParameters)
+        }
 
     internal fun declaredToolNames(pcPaired: Boolean, tvPaired: Boolean): List<String> =
-        buildToolEntries(pcPaired, tvPaired).map { it.first }
+        buildToolSpecList(pcPaired, tvPaired).map { it.name }
 
-    private fun buildToolEntries(pcPaired: Boolean, tvPaired: Boolean): List<Pair<String, FunctionDeclaration>> {
+    internal fun buildToolConfig(hasDeclarations: Boolean): ToolConfig =
+        ToolConfig(if (hasDeclarations) FunctionCallingConfig.auto() else FunctionCallingConfig.none())
+
+    internal fun extractFunctionCalls(response: GenerateContentResponse): List<FunctionCallPart> {
+        val direct = response.functionCalls
+        if (direct.isNotEmpty()) return direct
+        return response.candidates.firstOrNull()
+            ?.content
+            ?.parts
+            ?.filterIsInstance<FunctionCallPart>()
+            .orEmpty()
+    }
+
+    private fun buildToolSpecList(pcPaired: Boolean, tvPaired: Boolean): List<ToolSpec> {
         fun entry(
             name: String,
             description: String,
             parameters: Map<String, Schema>,
             optionalParameters: List<String> = emptyList()
-        ): Pair<String, FunctionDeclaration> =
-            name to FunctionDeclaration(name, description, parameters, optionalParameters)
+        ): ToolSpec =
+            ToolSpec(name, description, parameters, optionalParameters)
 
         val list = mutableListOf(
             entry(
@@ -292,7 +320,7 @@ open class FirebaseAiService {
             ),
             entry(
                 "type_text",
-                "Enter explicit user-provided text into a single uniquely identified, visible, enabled, editable, non-password UI field in the active external app. Never types into password, OTP, PIN, or payment credential fields, never extracts or submits screen secrets, never triggers send/submit automatically, and requires confirmation for sensitive fields.",
+                "Enter explicit user-provided text into a single uniquely identified, visible, enabled, editable, non-password UI field in the active external app. Never types into password, OTP, PIN, or payment credential fields, never extracts or submits screen secrets, and requires confirmation for sensitive fields.",
                 mapOf(
                     "text" to Schema.string("Exact explicit text requested by the user to enter into the field"),
                     "view_id" to Schema.string("Resource view ID of the editable target field"),
@@ -301,9 +329,10 @@ open class FirebaseAiService {
                     "target_text" to Schema.string("Current visible text in the target field if matching by current text"),
                     "class_name" to Schema.string("Optional widget class name, e.g. 'EditText'"),
                     "expected_package" to Schema.string("Expected external app package name to guard against screen changes"),
-                    "expected_fingerprint" to Schema.string("Optional target fingerprint from find_ui_element to verify field identity")
+                    "expected_fingerprint" to Schema.string("Optional target fingerprint from find_ui_element to verify field identity"),
+                    "submit" to Schema.boolean("Optional: submit a non-sensitive Search or URL bar after typing (blocked on Send/Pay/Buy/Delete/Login fields)")
                 ),
-                optionalParameters = listOf("view_id", "hint", "content_description", "target_text", "class_name", "expected_package", "expected_fingerprint")
+                optionalParameters = listOf("view_id", "hint", "content_description", "target_text", "class_name", "expected_package", "expected_fingerprint", "submit")
             ),
             entry(
                 "scroll_ui",
@@ -380,7 +409,8 @@ open class FirebaseAiService {
         val model = Firebase.ai.generativeModel(
             modelName = selectedModel,
             systemInstruction = content { text(systemPrompt) },
-            tools = listOf(Tool.functionDeclarations(declarations))
+            tools = listOf(Tool.functionDeclarations(declarations)),
+            toolConfig = buildToolConfig(declarations.isNotEmpty())
         )
 
         val chatHistory = history.takeLast(12).map { (role, text) ->
@@ -394,6 +424,8 @@ open class FirebaseAiService {
         }
 
         val accumulatedFinal = StringBuilder()
+        var toolsExecutedCount = 0
+        var lastToolSummary = ""
 
         for (round in 0 until MAX_TOOL_ROUNDS) {
             val response = try {
@@ -407,14 +439,18 @@ open class FirebaseAiService {
                 throw e
             }
 
-            val functionCalls = response.functionCalls
+            val functionCalls = extractFunctionCalls(response)
             if (functionCalls.isEmpty()) {
                 val text = response.text.orEmpty().trim()
                 if (text.isNotEmpty()) {
                     accumulatedFinal.append(text)
                     emit(AiStreamEvent.PartialText(accumulatedFinal.toString()))
                 }
-                emit(AiStreamEvent.Completed(accumulatedFinal.toString().ifBlank { "Done." }))
+                val fallbackReply = when {
+                    toolsExecutedCount > 0 && lastToolSummary.isNotBlank() -> lastToolSummary
+                    else -> "I couldn't generate a response for that right now. Please try rephrasing."
+                }
+                emit(AiStreamEvent.Completed(accumulatedFinal.toString().ifBlank { fallbackReply }))
                 return@flow
             }
 
@@ -422,6 +458,10 @@ open class FirebaseAiService {
             for (call in functionCalls) {
                 emit(AiStreamEvent.ToolStarted(call.name, friendlyToolLabel(call.name)))
                 val execResult = executeTool(call)
+                toolsExecutedCount += 1
+                if (execResult.summary.isNotBlank()) {
+                    lastToolSummary = execResult.summary
+                }
                 emit(AiStreamEvent.ToolFinished(call.name, execResult.ok, execResult.summary))
                 val respJson = buildJsonObject {
                     put("ok", execResult.ok)
@@ -431,25 +471,41 @@ open class FirebaseAiService {
                 toolResponses.add(FunctionResponsePart(call.name, respJson))
             }
 
-            nextMessage = content("user") {
+            nextMessage = content("function") {
                 toolResponses.forEach { part(it) }
             }
         }
 
-        // Final summary round if max rounds reached
-        val finalStream = withTimeout(AI_TIMEOUT_MS) {
-            chat.sendMessageStream(content("user") {
-                text("Summarize what you completed and found cleanly without calling more tools.")
-            })
-        }
-        finalStream.collect { chunk ->
-            val piece = chunk.text.orEmpty()
-            if (piece.isNotEmpty()) {
-                accumulatedFinal.append(piece)
-                emit(AiStreamEvent.PartialText(accumulatedFinal.toString()))
+        // Final summary round with tools explicitly disabled so no further tool calls can be emitted.
+        val toolFreeSummaryModel = Firebase.ai.generativeModel(
+            modelName = selectedModel,
+            systemInstruction = content {
+                text("$systemPrompt\n\nTools are disabled for this final summary turn. Reply in plain conversational text only.")
+            },
+            toolConfig = buildToolConfig(hasDeclarations = false)
+        )
+        runCatching {
+            val summaryChat = toolFreeSummaryModel.startChat(history = chat.history)
+            val finalStream = withTimeout(AI_TIMEOUT_MS) {
+                summaryChat.sendMessageStream(content("user") {
+                    text("Summarize what you completed and found cleanly in plain text without calling more tools.")
+                })
             }
+            finalStream.collect { chunk ->
+                val piece = chunk.text.orEmpty()
+                if (piece.isNotEmpty()) {
+                    accumulatedFinal.append(piece)
+                    emit(AiStreamEvent.PartialText(accumulatedFinal.toString()))
+                }
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "Final tool-free summary stream fallback triggered", err)
         }
-        emit(AiStreamEvent.Completed(accumulatedFinal.toString().ifBlank { "Done." }))
+        val finalFallback = lastToolSummary.ifBlank {
+            "I reached the tool step limit before finishing. Please try a shorter step."
+        }
+        emit(AiStreamEvent.Completed(accumulatedFinal.toString().trim().ifBlank { finalFallback }))
     }
 
     suspend fun generateImage(prompt: String): Bitmap {
@@ -463,7 +519,7 @@ open class FirebaseAiService {
         }
     }
 
-    private fun friendlyToolLabel(name: String): String = when (name) {
+    internal fun friendlyToolLabel(name: String): String = when (name) {
         "get_weather" -> "Checking weather"
         "get_news" -> "Reading headlines"
         "find_places" -> "Finding nearby places"

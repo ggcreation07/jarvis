@@ -382,7 +382,11 @@ object DirectCommandMatcher {
             lowerNorm.endsWith(" settings") ||
             lowerNorm.startsWith("uninstall ") ||
             lowerNorm.startsWith("delete ") ||
-            lowerNorm.contains("screen")
+            lowerNorm.contains("screen") ||
+            lowerNorm.contains(" in ") ||
+            lowerNorm.contains(" on ") ||
+            lowerNorm.contains("://") ||
+            Regex("\\.[a-z]{2,6}(?:/.*)?$").containsMatchIn(lowerNorm)
         ) {
             return null
         }

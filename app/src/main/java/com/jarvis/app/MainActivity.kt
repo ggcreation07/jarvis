@@ -60,6 +60,7 @@ import com.jarvis.app.ui.sheets.DevicePowerSheet
 import com.jarvis.app.ui.sheets.HandsFreeSheet
 import com.jarvis.app.ui.sheets.MemorySheet
 import com.jarvis.app.ui.sheets.QuickStartSheet
+import com.jarvis.app.ui.sheets.PermissionOnboardingSheet
 import com.jarvis.app.ui.sheets.RemoteDesktopScreen
 import com.jarvis.app.ui.sheets.RemotePcAndTvSheet
 import com.jarvis.app.ui.sheets.RoutinesSheet
@@ -288,6 +289,10 @@ class MainActivity : ComponentActivity() {
                                     onClose = { viewModel.closeOverlay() }
                                 )
                                 OverlayType.QUICK_START -> QuickStartSheet(
+                                    viewModel = viewModel,
+                                    onClose = { viewModel.closeOverlay() }
+                                )
+                                OverlayType.PERMISSION_ONBOARDING -> PermissionOnboardingSheet(
                                     viewModel = viewModel,
                                     onClose = { viewModel.closeOverlay() }
                                 )

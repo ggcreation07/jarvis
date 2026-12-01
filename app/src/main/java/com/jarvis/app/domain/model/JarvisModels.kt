@@ -26,7 +26,8 @@ enum class OverlayType {
     COMMAND_PALETTE,
     TASKS_ACTIVITY,
     ROUTINES,
-    QUICK_START
+    QUICK_START,
+    PERMISSION_ONBOARDING
 }
 
 @Immutable

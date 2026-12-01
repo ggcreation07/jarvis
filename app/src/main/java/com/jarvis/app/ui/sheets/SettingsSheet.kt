@@ -719,15 +719,21 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("Interface Customize Quick Start")) {
+                if (matches("Interface Customize Quick Start Onboarding")) {
                     item {
-                        SectionCard("Interface") {
+                        SectionCard("Interface & Permissions") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.CUSTOMIZE) }) {
                                     Text("Customize HUD")
                                 }
                                 OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.QUICK_START) }) {
                                     Text("Quick Start")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.openOverlay(OverlayType.PERMISSION_ONBOARDING) },
+                                    modifier = Modifier.testTag("settings_open_onboarding_button")
+                                ) {
+                                    Text("Permission Onboarding")
                                 }
                             }
                         }

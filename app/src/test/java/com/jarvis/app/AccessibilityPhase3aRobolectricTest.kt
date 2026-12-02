@@ -688,4 +688,33 @@ class AccessibilityPhase3aRobolectricTest {
         assertEquals(ScreenInteractionStatus.SUCCESS.name, clickRes.payload["result_code"]?.jsonPrimitive?.content)
         assertEquals(1, pieClicks)
     }
+
+    @Test
+    fun `click_ui_element matches native icon button via contentDescription when text is blank`() = runBlocking {
+        val service = connectService()
+        val root = makeNode(pkg = "com.example.music", className = "android.widget.LinearLayout")
+        var settingsClicks = 0
+        val iconBtn = makeNode(
+            pkg = "com.example.music",
+            className = "android.widget.ImageButton",
+            text = null,
+            contentDescription = "Audio Quality",
+            viewId = "com.example.music:id/audio_quality_btn",
+            clickable = true
+        )
+        Shadows.shadowOf(iconBtn).setOnPerformActionListener { action, _ ->
+            if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                settingsClicks += 1
+                true
+            } else {
+                false
+            }
+        }
+        Shadows.shadowOf(root).addChild(iconBtn)
+        attachActiveExternalWindow(service, root)
+
+        val clickRes = executor.execute("click_ui_element", mapOf("text" to JsonPrimitive("Audio Quality"))) {}
+        assertTrue("Expected icon button click via contentDescription to succeed, got: ${clickRes.summary}", clickRes.ok)
+        assertEquals(1, settingsClicks)
+    }
 }

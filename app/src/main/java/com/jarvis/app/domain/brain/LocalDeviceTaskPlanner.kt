@@ -34,11 +34,12 @@ enum class LocalTaskAction(
     TYPE_TEXT("type_text", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_TYPE_TEXT),
     SCROLL_UI("scroll_ui", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_SCROLL),
     APP_SEARCH("app_search", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_TYPE_TEXT),
-    CLICK_RESULT("click_ui_result", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_CLICK);
+    CLICK_RESULT("click_ui_result", isUiChanging = true, isIdempotent = false, DeviceActionId.UI_CLICK),
+    READ_NOTIFICATIONS("read_notifications", isUiChanging = false, isIdempotent = true, DeviceActionId.READ_NOTIFICATIONS);
 
     fun toPlannedTaskAction(): PlannedTaskAction = when (this) {
         OPEN_APP -> PlannedTaskAction.OPEN_APP
-        WAIT_FOR_APP, VERIFY_FOREGROUND_APP, READ_SCREEN -> PlannedTaskAction.READ_SCREEN
+        WAIT_FOR_APP, VERIFY_FOREGROUND_APP, READ_SCREEN, READ_NOTIFICATIONS -> PlannedTaskAction.READ_SCREEN
         FIND_UI_ELEMENT -> PlannedTaskAction.FIND_UI_ELEMENT
         CLICK_UI_ELEMENT, CLICK_RESULT, OPEN_SETTINGS, NAVIGATE -> PlannedTaskAction.CLICK_UI_ELEMENT
         TYPE_TEXT, APP_SEARCH -> PlannedTaskAction.TYPE_TEXT
@@ -425,7 +426,57 @@ class LocalDeviceTaskPlanner(
         }
     }
 
+    private fun preprocessConjunctiveClauses(input: String): String {
+        val sb = StringBuilder()
+        var activeQuote: Char? = null
+        var segmentStart = 0
+        var i = 0
+        fun normalizeUnquoted(segment: String): String = segment
+            .replace(
+                Regex(
+                    "\\b(?:(?:active |current )?screen(?: ko)? (?:read|padh|scan|check)|read(?: the)?(?: active| current| visible)? screen)\\s+(?:karke|kar ke|karake|to)\\s+",
+                    RegexOption.IGNORE_CASE
+                ),
+                "read screen, "
+            )
+            .replace(
+                Regex("\\bscreen\\s+(?:padh\\s*ke|padhkar)\\s+", RegexOption.IGNORE_CASE),
+                "read screen, "
+            )
+            .replace(
+                Regex("(?:स्क्रीन(?:\\s+को)?\\s+(?:पढ़\\s*के|पढ़कर|रीड\\s*करके|चेक\\s*करके)|स्क्रीन\\s+वाचून)\\s+"),
+                "read screen, "
+            )
+
+        while (i < input.length) {
+            val ch = input[i]
+            if (activeQuote != null) {
+                if (ch == activeQuote) {
+                    activeQuote = null
+                    sb.append(input.substring(segmentStart, i + 1))
+                    segmentStart = i + 1
+                }
+                i++
+                continue
+            }
+            if (ch == '"' || ch == '\'') {
+                if (i > segmentStart) {
+                    sb.append(normalizeUnquoted(input.substring(segmentStart, i)))
+                }
+                activeQuote = ch
+                segmentStart = i
+            }
+            i++
+        }
+        if (segmentStart < input.length) {
+            val tail = input.substring(segmentStart)
+            sb.append(if (activeQuote == null) normalizeUnquoted(tail) else tail)
+        }
+        return sb.toString()
+    }
+
     private fun splitMultiStepClauses(input: String): List<String> {
+        val preprocessed = preprocessConjunctiveClauses(input)
         val delimiterRegex = Regex(
             "(?:\\s*;\\s*|\\s*,\\s*(?:and\\s+)?then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|\\s*,\\s+and\\s+|\\s+and\\s+|\\s+aur\\s+phir\\s+|\\s+aur\\s+|\\s+phir\\s+|\\s+fir\\s+|\\s+और\\s+फिर\\s+|\\s+उसके\\s+बाद\\s+|\\s+और\\s+|\\s+फिर\\s+|\\s+आणि\\s+नंतर\\s+|\\s+त्यानंतर\\s+|\\s+आणि\\s+|\\s+नंतर\\s+|\\s*,\\s*)",
             RegexOption.IGNORE_CASE
@@ -434,8 +485,8 @@ class LocalDeviceTaskPlanner(
         val current = StringBuilder()
         var activeQuote: Char? = null
         var i = 0
-        while (i < input.length) {
-            val ch = input[i]
+        while (i < preprocessed.length) {
+            val ch = preprocessed[i]
             if (activeQuote != null) {
                 current.append(ch)
                 if (ch == activeQuote) {
@@ -450,7 +501,7 @@ class LocalDeviceTaskPlanner(
                 i++
                 continue
             }
-            val match = delimiterRegex.matchAt(input, i)
+            val match = delimiterRegex.matchAt(preprocessed, i)
             if (match != null && match.value.isNotEmpty()) {
                 val piece = current.toString().trim().trimEnd('.', '।', '!')
                 if (piece.isNotBlank()) clauses.add(piece)
@@ -685,9 +736,10 @@ class LocalDeviceTaskPlanner(
         parseAppInteractionClause(cleaned, lower, lastAppTarget, lastAppQuery)?.let { return it }
 
         // 7. Read visible screen (English, Hinglish, Hindi, Marathi)
-        if (Regex("^(?:read|inspect|scan|check) (?:the )?(?:active |current |visible )?(?:screen|content|visible content)$").matches(lower) ||
-            Regex("^screen (?:padho|read karo|batao|dikhao)$").matches(lower) ||
-            Regex("^स्क्रीन (?:पढ़ो|पढ़ें|बताओ|दिखाओ|वाच|वाचा|सांग|दाखवा)$").matches(cleaned)
+        if (Regex("^(?:read|inspect|scan|check) (?:the |my )?(?:active |current |visible )?(?:screen|content|visible content|screen content)$").matches(lower) ||
+            Regex("^screen (?:ko )?(?:padho|padh|read karo|read kar|read kar do|read kar sake|batao|dikhao)$").matches(lower) ||
+            Regex("^screen (?:pe|par) kya (?:hai|likha hai)$").matches(lower) ||
+            Regex("^स्क्रीन (?:को )?(?:पढ़ो|पढ़ें|पढ़|बताओ|दिखाओ|रीड करो|वाच|वाचा|सांग|दाखवा)$").matches(cleaned)
         ) {
             return ClauseParse.Step(
                 DraftLocalStep(
@@ -786,7 +838,24 @@ class LocalDeviceTaskPlanner(
                         action = LocalTaskAction.NAVIGATE,
                         description = "Navigate: $nav",
                         args = direct.args,
-                        requiredCapability = cap
+                    requiredCapability = cap
+                )
+            )
+        }
+            "read_notifications" -> {
+                val isLatest = direct.args["latest_only"] == "true"
+                val appFilter = direct.args["app"].orEmpty()
+                val desc = when {
+                    isLatest -> "Read latest notification"
+                    appFilter.isNotBlank() -> "Read notifications from $appFilter"
+                    else -> "Read active notifications"
+                }
+                ClauseParse.Step(
+                    DraftLocalStep(
+                        action = LocalTaskAction.READ_NOTIFICATIONS,
+                        description = desc,
+                        args = direct.args,
+                        requiredCapability = DeviceActionId.READ_NOTIFICATIONS
                     )
                 )
             }
@@ -900,19 +969,35 @@ class LocalDeviceTaskPlanner(
         lastAppTarget: ResolvedAppInfo?,
         lastAppQuery: String
     ): ClauseParse? {
+        val invalidAppNames = setOf(
+            "it", "that", "this", "app", "application", "screen", "active screen", "current screen",
+            "current app", "this app", "that app", "same app", "us app", "is app",
+            "search bar", "the search bar", "searchbar", "field", "box", "near me", "nearby"
+        )
+
         fun resolveKnownInteractiveApp(rawApp: String): ResolvedAppInfo? {
             val cleanName = DirectCommandMatcher.normalizeAppTarget(rawApp).trim()
             if (cleanName.isBlank()) return null
-            appResolver(cleanName)?.let { return it }
             val l = cleanName.lowercase(Locale.ROOT)
-            return when {
-                l == "youtube" || l == "yt" -> ResolvedAppInfo("com.google.android.youtube", "YouTube")
-                l == "play store" || l == "google play" || l == "google play store" || l == "playstore" ->
+            if (l in invalidAppNames) return null
+            appResolver(cleanName)?.let { return it }
+            return when (l) {
+                "youtube", "yt" -> ResolvedAppInfo("com.google.android.youtube", "YouTube")
+                "play store", "google play", "google play store", "playstore" ->
                     ResolvedAppInfo("com.android.vending", "Google Play Store")
-                l == "chrome" || l == "google chrome" || l == "browser" ->
+                "chrome", "google chrome", "browser" ->
                     ResolvedAppInfo("com.android.chrome", "Chrome")
-                l == "youtube music" -> ResolvedAppInfo("com.google.android.apps.youtube.music", "YouTube Music")
-                l == "spotify" -> ResolvedAppInfo("com.spotify.music", "Spotify")
+                "youtube music", "yt music" ->
+                    ResolvedAppInfo("com.google.android.apps.youtube.music", "YouTube Music")
+                "spotify" -> ResolvedAppInfo("com.spotify.music", "Spotify")
+                "whatsapp" -> ResolvedAppInfo("com.whatsapp", "WhatsApp")
+                "instagram", "insta" -> ResolvedAppInfo("com.instagram.android", "Instagram")
+                "telegram" -> ResolvedAppInfo("org.telegram.messenger", "Telegram")
+                "gmail" -> ResolvedAppInfo("com.google.android.gm", "Gmail")
+                "maps", "google maps" -> ResolvedAppInfo("com.google.android.apps.maps", "Maps")
+                "amazon" -> ResolvedAppInfo("in.amazon.mShop.android.shopping", "Amazon")
+                "flipkart" -> ResolvedAppInfo("com.flipkart.android", "Flipkart")
+                "settings" -> ResolvedAppInfo("com.android.settings", "Settings")
                 else -> null
             }
         }
@@ -926,7 +1011,7 @@ class LocalDeviceTaskPlanner(
             isUrlNavigation: Boolean = false
         ): ClauseParse {
             val cleanQuery = query.trim().trim('"', '\'').trim()
-            val resolvedInfo = targetApp ?: resolveKnownInteractiveApp(fallbackAppName)
+            val resolvedInfo = targetApp ?: if (fallbackAppName.isNotBlank()) resolveKnownInteractiveApp(fallbackAppName) else null
             val appPkg = resolvedInfo?.packageName.orEmpty()
             val appLabel = resolvedInfo?.label?.ifBlank { fallbackAppName } ?: fallbackAppName.ifBlank { "current app" }
             val drafts = mutableListOf<DraftLocalStep>()
@@ -978,25 +1063,62 @@ class LocalDeviceTaskPlanner(
             return if (drafts.size == 1) ClauseParse.Step(drafts.first()) else ClauseParse.Steps(drafts)
         }
 
-        // Case 1: Explicit app + action in a single clause:
-        // "search <q> on YouTube", "search <q> on Play Store", "search <q> in Chrome"
+        // Case 0: Explicit foreground search-bar commands (currently open app)
+        val fgSearchBarEn = Regex(
+            "^(?:search(?: for)?|look up|type|enter) (.+?) (?:in|into|on) (?:the )?(?:search ?bar|app search ?bar|current app|this app)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (fgSearchBarEn != null) {
+            val q = fgSearchBarEn.groupValues[1].trim()
+            if (q.isNotBlank()) {
+                return buildAppSearchSteps(lastAppTarget, "", q, includeOpenApp = false, playFirstResult = false)
+            }
+        }
+        val fgSearchBarIndic = Regex(
+            "^(?:(?:is |current )?(?:app |screen )?(?:ke |ka |ki )?)?(?:search ?bar|सर्च बार) (?:me|mein|par|pe|में|पर|मध्ये) (.+?) (?:search (?:karo|kar|kar do|kar sake|karna hai)?|type (?:karo|kar)?|likho|सर्च (?:करो|करें|कर)|टाइप (?:करो|करें)|लिखो|शोध|शोधा)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (fgSearchBarIndic != null) {
+            val q = fgSearchBarIndic.groupValues[1].trim()
+            if (q.isNotBlank()) {
+                return buildAppSearchSteps(lastAppTarget, "", q, includeOpenApp = false, playFirstResult = false)
+            }
+        }
+
+        // Case 1: Explicit app + action in a single clause (supports ANY installed/known app):
+        // "search <q> on YouTube", "search <q> in WhatsApp", "search <q> in MyShop app"
         val appSearchMatch = Regex(
-            "^(?:search(?: for)?|find|look up) (.+?) (?:on|in) (youtube|play ?store|google play(?: store)?|chrome|google chrome|spotify|youtube music)$",
+            "^(?:search(?: for)?|look up) (.+?) (?:on|in) (?:the )?(.+?)$",
             RegexOption.IGNORE_CASE
         ).find(cleaned)
         if (appSearchMatch != null) {
-            val q = appSearchMatch.groupValues[1]
-            val app = appSearchMatch.groupValues[2]
-            return buildAppSearchSteps(null, app, q, includeOpenApp = true, playFirstResult = false)
+            val q = appSearchMatch.groupValues[1].trim()
+            val rawAppPhrase = appSearchMatch.groupValues[2].trim()
+            val lowerPhrase = rawAppPhrase.lowercase(Locale.ROOT)
+            val explicitAppSuffix = lowerPhrase.endsWith(" app") || lowerPhrase.endsWith(" search bar")
+            val candidateAppName = rawAppPhrase
+                .removeSuffix(" search bar")
+                .removeSuffix(" Search Bar")
+                .removeSuffix(" app")
+                .removeSuffix(" App")
+                .trim()
+            val resolved = resolveKnownInteractiveApp(candidateAppName)
+            if (resolved != null || explicitAppSuffix) {
+                val label = resolved?.label ?: candidateAppName
+                return buildAppSearchSteps(resolved, label, q, includeOpenApp = true, playFirstResult = false)
+            }
         }
 
-        // "play <q> on YouTube"
-        val playOnYt = Regex(
-            "^(?:play|watch) (.+?) (?:on|in) (youtube)$",
+        // "play <q> on YouTube" / "play <q> on Spotify"
+        val playOnMediaApp = Regex(
+            "^(?:play|watch) (.+?) (?:on|in) (youtube|youtube music|spotify)$",
             RegexOption.IGNORE_CASE
         ).find(cleaned)
-        if (playOnYt != null) {
-            return buildAppSearchSteps(null, "YouTube", playOnYt.groupValues[1], includeOpenApp = true, playFirstResult = true)
+        if (playOnMediaApp != null) {
+            val appRaw = playOnMediaApp.groupValues[2]
+            val resolved = resolveKnownInteractiveApp(appRaw)
+            val isYt = (resolved?.packageName == "com.google.android.youtube") || appRaw.equals("youtube", ignoreCase = true)
+            return buildAppSearchSteps(resolved, resolved?.label ?: appRaw, playOnMediaApp.groupValues[1], includeOpenApp = true, playFirstResult = isYt)
         }
 
         // "open <url> in Chrome" / "go to <url> in Chrome"
@@ -1010,27 +1132,32 @@ class LocalDeviceTaskPlanner(
             return buildAppSearchSteps(null, "Chrome", target, includeOpenApp = true, playFirstResult = false, isUrlNavigation = looksUrl)
         }
 
-        // Hinglish/Hindi/Marathi single clause: "YouTube pe <q> search karo", "Play Store pe <q> search karo", "Chrome me <url> kholo"
+        // Hinglish/Hindi/Marathi single clause for ANY resolved/known app:
+        // "YouTube pe <q> search karo", "WhatsApp me Rahul search karo", "Amazon par shoes search karo"
         val indicAppSearch = Regex(
-            "^(youtube|play ?store|google play|chrome|यूट्यूब|प्ले स्टोर|क्रोम) (?:pe|par|me|mein|पर|में|वर|मध्ये) (.+?) (?:search karo|search kar|play karo|play kar|chalao|kholo|सर्च करो|सर्च करें|चलाओ|प्ले करो|खोलो|शोध|शोधा|उघड|उघडा|चालव|चालवा)$",
+            "^(.+?) (?:ke search ?bar )?(?:pe|par|me|mein|पर|में|वर|मध्ये) (.+?) (?:search (?:karo|kar|kar do|kar sake)?|play (?:karo|kar)?|chalao|kholo|सर्च (?:करो|करें|कर)|चलाओ|प्ले करो|खोलो|शोध|शोधा|उघड|उघडा|चालव|चालवा)$",
             RegexOption.IGNORE_CASE
         ).find(cleaned)
         if (indicAppSearch != null) {
-            val app = indicAppSearch.groupValues[1]
-            val q = indicAppSearch.groupValues[2]
-            val wantsPlay = lower.contains("play") || lower.contains("chalao") || cleaned.contains("चलाओ") || cleaned.contains("प्ले") || cleaned.contains("चालव")
-            val isUrl = (app.equals("chrome", true) || app == "क्रोम") && (q.contains('.') || q.startsWith("http", true))
-            return buildAppSearchSteps(null, app, q, includeOpenApp = true, playFirstResult = wantsPlay, isUrlNavigation = isUrl)
+            val rawApp = indicAppSearch.groupValues[1].trim()
+            val q = indicAppSearch.groupValues[2].trim()
+            val resolved = resolveKnownInteractiveApp(rawApp)
+            if (resolved != null && q.isNotBlank()) {
+                val isYt = resolved.packageName == "com.google.android.youtube"
+                val wantsPlay = isYt && (lower.contains("play") || lower.contains("chalao") || cleaned.contains("चलाओ") || cleaned.contains("प्ले") || cleaned.contains("चालव"))
+                val isUrl = resolved.packageName == "com.android.chrome" && (q.contains('.') || q.startsWith("http", true))
+                return buildAppSearchSteps(resolved, resolved.label, q, includeOpenApp = true, playFirstResult = wantsPlay, isUrlNavigation = isUrl)
+            }
         }
 
-        // Case 2: Subsequent clause after "open YouTube and ...":
+        // Case 2: Subsequent clause after "open <AnyApp> and ...":
         // e.g. "search <q>", "play <q>", "go to <url>", "<q> search karo", "<q> play karo"
         if (lastAppTarget != null || lastAppQuery.isNotBlank()) {
             val resolvedCtx = lastAppTarget ?: resolveKnownInteractiveApp(lastAppQuery)
             val ctxAppName = resolvedCtx?.label ?: lastAppQuery
 
             val bareSearch = Regex(
-                "^(?:search(?: for)?|find|look up) (.+)$",
+                "^(?:search(?: for)?|look up) (.+)$",
                 RegexOption.IGNORE_CASE
             ).find(cleaned)
             if (bareSearch != null) {
@@ -1063,7 +1190,7 @@ class LocalDeviceTaskPlanner(
             }
 
             val bareIndicSearch = Regex(
-                "^(.+?) (?:search karo|search kar|play karo|play kar|सर्च करो|सर्च करें|प्ले करो|चलाओ|शोध|शोधा)$",
+                "^(.+?) (?:search (?:karo|kar|kar do|kar sake)?|play (?:karo|kar)?|सर्च (?:करो|करें|कर)|प्ले करो|चलाओ|शोध|शोधा)$",
                 RegexOption.IGNORE_CASE
             ).find(cleaned)
             if (bareIndicSearch != null) {
@@ -1075,6 +1202,38 @@ class LocalDeviceTaskPlanner(
                     return buildAppSearchSteps(resolvedCtx, ctxAppName, q, includeOpenApp = false, playFirstResult = wantsPlay)
                 }
             }
+        } else {
+            // Case 3: Standalone foreground search in whatever app is already open (without naming an app)
+            val fgBareSearch = Regex("^(?:search(?: for)?|look up) (.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+            if (fgBareSearch != null) {
+                val q = fgBareSearch.groupValues[1].trim()
+                val qLower = q.lowercase(Locale.ROOT)
+                val isBlockedWebOrMeta = qLower in setOf("element", "button", "field", "item", "it", "that", "screen") ||
+                    qLower.contains("near me") ||
+                    qLower.contains("nearby") ||
+                    qLower.contains("weather") ||
+                    qLower.contains("news") ||
+                    qLower.contains(" in ") ||
+                    qLower.contains(" on ")
+                if (q.isNotBlank() && !isBlockedWebOrMeta) {
+                    return buildAppSearchSteps(null, "", q, includeOpenApp = false, playFirstResult = false)
+                }
+            }
+
+            val fgIndicBareSearch = Regex(
+                "^(.+?) (?:search (?:karo|kar|kar do|kar sake)|सर्च (?:करो|करें|कर))$",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (fgIndicBareSearch != null) {
+                val q = fgIndicBareSearch.groupValues[1].trim()
+                val qLower = q.lowercase(Locale.ROOT)
+                val hasLocativePronounOrAppPhrase = qLower.contains(" mein") || qLower.contains(" me ") ||
+                    qLower.contains(" par") || qLower.contains(" pe ") ||
+                    qLower.startsWith("us ") || qLower.startsWith("is ") || qLower in invalidAppNames
+                if (q.isNotBlank() && !hasLocativePronounOrAppPhrase) {
+                    return buildAppSearchSteps(null, "", q, includeOpenApp = false, playFirstResult = false)
+                }
+            }
         }
 
         return null
@@ -1083,11 +1242,17 @@ class LocalDeviceTaskPlanner(
     private fun parseClickClause(cleaned: String): DraftLocalStep? {
         val rawTarget = Regex("^(?:click|tap|press|select) (?:on )?(?:the )?(.+)$", RegexOption.IGNORE_CASE)
             .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:par|pe) (?:click|tap) (?:karo|kar)$", RegexOption.IGNORE_CASE)
+            ?: Regex("^(.+?) (?:par|pe|ko) (?:click|tap|press) (?:karo|kar|kar do|kar sake|karein)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:click|tap) (?:karo|kar|kar do|kar sake)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:dabao|daba do)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^(?:click|tap) (?:karo|kar) (.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:पर|पे) (?:क्लिक|टैप) (?:करो|कर|करें|दो)$")
+            ?: Regex("^(.+?) (?:पर|पे|को) (?:क्लिक|टैप) (?:करो|कर|करें|दो)$")
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:क्लिक|टैप) (?:करो|करें|दो)$")
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^(.+?) वर (?:क्लिक|टॅप) (?:कर|करा)$")
                 .find(cleaned)?.groupValues?.get(1)

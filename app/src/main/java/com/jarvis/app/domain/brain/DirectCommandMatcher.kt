@@ -50,7 +50,7 @@ object DirectCommandMatcher {
     internal fun looksMultiClause(text: String): Boolean {
         val outsideQuotes = text.replace(Regex("\"[^\"]*\"|'[^']*'"), " ")
         return Regex(
-            "(?:;|\\band\\b|\\bthen\\b|\\baur\\b|\\bphir\\b|\\bऔर\\b|\\bफिर\\b|\\bआणि\\b|\\bनंतर\\b|,)",
+            "(?:;|\\band\\b|\\bthen\\b|\\baur\\b|\\bphir\\b|\\bऔर\\b|\\bफिर\\b|\\bआणि\\b|\\bनंतर\\b|,|\\b(?:screen|स्क्रीन)\\b[^,;]*(?:karke|kar\\s+ke|padh\\s*ke|dekh\\s*ke|करके|पढ़\\s*के|वाचून))",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(outsideQuotes)
     }
@@ -300,7 +300,7 @@ object DirectCommandMatcher {
             "^(?:what(?:'s| is) the )?(?:latest|last|newest|most recent) notification(?:\\s+from\\s+.*)?$"
         ).matches(lower) ||
             Regex("^(?:read|check|show|tell me) (?:the )?(?:latest|last|newest) notification$").matches(lower) ||
-            Regex("^(?:latest|last|nayi|nai|aakhri|akhri) notification (?:kiski|kiska|kisne|kya|padho|sunao|batao|dikhao)(?: hai)?$").matches(lower) ||
+            Regex("^(?:latest|last|nayi|nai|aakhri|akhri) notification (?:kiski|kiska|kisne|kya|padho|sunao|batao|dikhao|read karo|check karo)(?: hai)?$").matches(lower) ||
             Regex("^(?:नवीनतम|नया|आखिरी|ताजा|लेटेस्ट) नोटिफिकेशन (?:किसका है|क्या है|किसने भेजा|पढ़ो|पढ़ें|सुनाओ|बताओ)$").matches(cleaned) ||
             Regex("^(?:नवीन|नवीनतम|शेवटचे|लेटेस्ट) नोटिफिकेशन (?:कोणाचे आहे|काय आहे|वाच|वाचा|सांग|सांगा)$").matches(cleaned)
         if (isLatest) {
@@ -312,29 +312,32 @@ object DirectCommandMatcher {
 
         // 2. General active notification reading
         val isReadAll = Regex(
-            "^(?:read|check|summarize|tell me)(?: all| my)? notifications?(?: please)?$"
+            "^(?:read|check|list|summarize|tell me)(?: all| my)?(?: unread| new| active)? notifications?(?: please)?$"
         ).matches(lower) ||
-            Regex("^(?:what are |any )?(?:my |new |unread )?notifications?$").matches(lower) ||
-            Regex("^(?:mere |meri |apne )?notifications? (?:padho|padh ke sunao|read karo|sunao|batao|dikhao)$").matches(lower) ||
-            Regex("^(?:padho|sunao) (?:mere )?notifications?$").matches(lower) ||
-            Regex("^(?:मेरे |सभी |नए )?(?:नोटिफिकेशन|नोटिफिकेशन्स|सूचनाएं?) (?:पढ़ो|पढ़ें|पढ़ के सुनाओ|सुनाओ|बताओ)$").matches(cleaned) ||
-            Regex("^(?:माझे |सर्व |नवीन )?(?:नोटिफिकेशन|नोटिफिकेशन्स) (?:वाच|वाचा|सांग|सांगा)$").matches(cleaned)
+            Regex("^(?:what are |any |is there any )?(?:my |new |unread |active )?notifications?$").matches(lower) ||
+            Regex("^(?:mere |meri |apne |sabhi |saare |sare )?notifications?(?: ko)? (?:padho|padh ke sunao|padh ke batao|read karo|read kar|read kar do|read kar sake|read kar sakte|check karo|check kar|sunao|batao|bata do)$").matches(lower) ||
+            Regex("^(?:koi )?notifications?(?: aaya| aaye| aye| aayi| ayi)?(?: hai| hain)(?: kya)?$").matches(lower) ||
+            Regex("^kya koi notifications?(?: aaya| aaye| hai| hain)?$").matches(lower) ||
+            Regex("^(?:padho|sunao|read karo|check karo) (?:mere |apne |sabhi )?notifications?$").matches(lower) ||
+            Regex("^(?:मेरे |सभी |नए )?(?:नोटिफिकेशन|नोटिफिकेशन्स|सूचनाएं?)(?: को)? (?:पढ़ो|पढ़ें|पढ़ के सुनाओ|पढ़ के बताओ|रीड करो|चेक करो|सुनाओ|बताओ|आया है|आए हैं)$").matches(cleaned) ||
+            Regex("^(?:कोई )?(?:नोटिफिकेशन|नोटिफिकेशन्स) (?:आया|आए) (?:है|हैं)(?: क्या)?$").matches(cleaned) ||
+            Regex("^(?:माझे |सर्व |नवीन )?(?:नोटिफिकेशन|नोटिफिकेशन्स) (?:वाच|वाचा|तपासा|सांग|सांगा)$").matches(cleaned)
         if (isReadAll) {
             return DirectActionMatch.ToolCall("read_notifications", emptyMap())
         }
 
         // 3. App-filtered notification reading (e.g., "WhatsApp notification sunao")
-        val rawAppCandidate = Regex("^(?:read|check|show) (.+?) notifications?$", RegexOption.IGNORE_CASE)
+        val rawAppCandidate = Regex("^(?:read|check|list|summarize|show) (.+?) notifications?$", RegexOption.IGNORE_CASE)
             .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^notifications? from (.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^any (.+?) notifications?$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:ka|ke|ki)? ?notifications? (?:sunao|padho|batao|read karo|check karo)$", RegexOption.IGNORE_CASE)
+            ?: Regex("^(.+?) (?:ka|ke|ki|me|mein)? ?notifications? (?:sunao|padho|batao|bata do|read karo|read kar|read kar sake|check karo)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:का|के|की) (?:नोटिफिकेशन|नोटिफिकेशन्स) (?:सुनाओ|पढ़ो|पढ़ें|बताओ)$")
+            ?: Regex("^(.+?) (?:का|के|की) (?:नोटिफिकेशन|नोटिफिकेशन्स) (?:सुनाओ|पढ़ो|पढ़ें|बताओ|रीड करो|चेक करो)$")
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:चा|चे|ची|च|चे) (?:नोटिफिकेशन|नोटिफिकेशन्स) (?:वाच|वाचा|सांग|सांगा)$")
+            ?: Regex("^(.+?) (?:चा|चे|ची|च|चे) (?:नोटिफिकेशन|नोटिफिकेशन्स) (?:वाच|वाचा|सांग|सांगा|तपासा)$")
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^(.+?) (?:नोटिफिकेशन|नोटिफिकेशन्स) (?:सुनाओ|पढ़ो|वाच|वाचा)$")
                 .find(cleaned)?.groupValues?.get(1)
@@ -343,9 +346,9 @@ object DirectCommandMatcher {
             val normalizedApp = normalizeAppTarget(rawAppCandidate)
             val lowerApp = normalizedApp.lowercase()
             val excludedWords = setOf(
-                "my", "all", "new", "unread", "the", "latest", "last", "recent",
-                "mere", "meri", "sab", "sabhi", "naye", "nai", "apne",
-                "मेरे", "सभी", "नए", "माझे", "सर्व", "नवीन"
+                "my", "all", "new", "unread", "active", "any", "the", "latest", "last", "recent", "read",
+                "mere", "meri", "sab", "sabhi", "saare", "sare", "naye", "nai", "apne", "koi", "app",
+                "मेरे", "सभी", "नए", "कोई", "माझे", "सर्व", "नवीन"
             )
             if (lowerApp.isNotBlank() && lowerApp !in excludedWords && !lowerApp.contains("panel") && !lowerApp.contains("shade")) {
                 return DirectActionMatch.ToolCall(

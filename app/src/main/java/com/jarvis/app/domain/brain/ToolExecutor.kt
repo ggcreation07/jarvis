@@ -1049,7 +1049,12 @@ class ToolExecutor(
                         ok("customize_screen", "Background set to $bg.")
                     }
                     "reset" -> {
-                        configStore.updateScreenConfig { com.jarvis.app.domain.model.ScreenConfig(quickStartCompleted = it.quickStartCompleted) }
+                        configStore.updateScreenConfig {
+                            com.jarvis.app.domain.model.ScreenConfig(
+                                quickStartCompleted = it.quickStartCompleted,
+                                permissionOnboardingCompleted = it.permissionOnboardingCompleted
+                            )
+                        }
                         ok("customize_screen", "Reset HUD appearance to defaults.")
                     }
                     else -> fail("customize_screen", "Unsupported screen action: $action")

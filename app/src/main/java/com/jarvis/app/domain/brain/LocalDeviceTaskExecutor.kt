@@ -1507,7 +1507,8 @@ class LocalDeviceTaskExecutor(
                 requireNonLoading = true,
                 readFresh = { toolExecutor.readScreenRaw() },
                 condition = { fresh ->
-                    (expectedPkg.isBlank() || fresh.packageName.equals(expectedPkg, ignoreCase = true)) &&
+                    val waitPkg = expectedPkg.ifBlank { snap.packageName }
+                    (waitPkg.isBlank() || fresh.packageName.equals(waitPkg, ignoreCase = true)) &&
                         findBestSearchEditableNode(fresh) != null
                 }
             )
@@ -1668,11 +1669,14 @@ class LocalDeviceTaskExecutor(
         }
         if (editables.isEmpty()) return null
         val searchLike = editables.firstOrNull { node ->
-            val combined = "${node.viewId} ${node.hintText} ${node.contentDescription} ${node.text}".lowercase()
+            val combined = "${node.viewId} ${node.hintText} ${node.contentDescription} ${node.text} ${node.className}".lowercase()
             combined.contains("search") || combined.contains("url") || combined.contains("query") ||
-                combined.contains("address") || combined.contains("web") || combined.contains("find")
+                combined.contains("address") || combined.contains("web") || combined.contains("find") ||
+                combined.contains("filter") || combined.contains("khoj") || combined.contains("सर्च") ||
+                combined.contains("ask") || combined.contains("searchautocomplete") ||
+                combined.contains("autocompletetextview")
         }
-        return searchLike ?: editables.singleOrNull()
+        return searchLike ?: editables.firstOrNull { it.isFocused } ?: editables.singleOrNull()
     }
 
     private fun findSearchLauncherNode(snapshot: com.jarvis.app.platform.ScreenSnapshot): com.jarvis.app.platform.UiNodeSnapshot? {
@@ -1683,7 +1687,17 @@ class LocalDeviceTaskExecutor(
             val normHint = SensitiveUiActionPolicy.normalizeForMatch(node.hintText)
             val normId = SensitiveUiActionPolicy.normalizeForMatch(node.viewId)
             val combined = "$normText $normDesc $normHint $normId"
-            val looksSearch = combined.contains("search") || normId.contains("url bar")
+            if (combined.contains("voice search") || combined.contains("microphone") ||
+                normDesc == "mic" || normText == "mic" ||
+                combined.contains("clear") || combined.contains("close") ||
+                combined.contains("camera search") || combined.contains("lens")
+            ) {
+                return@filter false
+            }
+            val looksSearch = combined.contains("search") || combined.contains("सर्च") ||
+                combined.contains("खोज") || combined.contains("filter") ||
+                normId.contains("url bar") || combined.contains("address bar") ||
+                combined.contains("omnibox")
             looksSearch && !SensitiveUiActionPolicy.isSensitiveText(node.text, node.contentDescription, node.viewId, packageName = snapshot.packageName)
         }
         return candidates.firstOrNull { it.isClickable } ?: candidates.firstOrNull()
@@ -1813,6 +1827,7 @@ class LocalDeviceTaskExecutor(
             LocalTaskAction.VERIFY_VOLUME,
             LocalTaskAction.VERIFY_FLASHLIGHT,
             LocalTaskAction.READ_SCREEN,
+            LocalTaskAction.READ_NOTIFICATIONS,
             LocalTaskAction.FIND_UI_ELEMENT -> {
                 return StepVerifyResult(
                     trackedPackage = resultPkg.ifBlank { previousTrackedPackage },

@@ -3,7 +3,6 @@ package com.jarvis.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,10 +44,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.jarvis.app.domain.model.HudStatus
 import com.jarvis.app.domain.model.OverlayType
 import com.jarvis.app.platform.RoutineAlarms
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import com.jarvis.app.ui.JarvisViewModel
 import com.jarvis.app.ui.components.resolveOrbState
 import com.jarvis.app.ui.screens.AssistantMainScreen
@@ -67,6 +71,7 @@ import com.jarvis.app.ui.sheets.RoutinesSheet
 import com.jarvis.app.ui.sheets.SettingsSheet
 import com.jarvis.app.ui.sheets.SkillsSheet
 import com.jarvis.app.ui.sheets.TasksActivitySheet
+import com.jarvis.app.ui.sheets.missingRuntimePermissionsForOnboarding
 import com.jarvis.app.ui.theme.JarvisTheme
 import com.jarvis.app.ui.theme.LocalJarvisColors
 
@@ -74,12 +79,59 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: JarvisViewModel by viewModels { JarvisViewModel.factory(application) }
 
+    private val firstLaunchPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        viewModel.markPermissionsUpdated()
+        if (results[Manifest.permission.READ_CALENDAR] == true) {
+            viewModel.updateBrain { it.copy(calendarSyncEnabled = true) }
+            viewModel.refreshCalendarIfEnabled()
+        }
+        if (
+            results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        ) {
+            viewModel.refreshTelemetryAndWeather()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
         enableEdgeToEdge()
 
         handleIncomingIntent(intent, fromSavedState = savedInstanceState != null)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(
+                    viewModel.firstLaunchPermissionSetupNeeded,
+                    viewModel.isVoiceOnlyUiActive,
+                    viewModel.activeOverlay
+                ) { needed, voiceOnlyUi, overlay ->
+                    Triple(needed, voiceOnlyUi, overlay)
+                }.collect { (needed, voiceOnlyUi, overlay) ->
+                    val skipForSpecialIntent = intent?.action == Intent.ACTION_SEND ||
+                        !intent?.getStringExtra(RoutineAlarms.EXTRA_ROUTINE_NAME).isNullOrBlank()
+                    if (
+                        needed == true &&
+                        !voiceOnlyUi &&
+                        !skipForSpecialIntent
+                    ) {
+                        if (overlay == OverlayType.NONE) {
+                            viewModel.openOverlay(OverlayType.PERMISSION_ONBOARDING)
+                        }
+                        if (!viewModel.hasAutoPromptedRuntimePermissions()) {
+                            viewModel.markAutoPromptedRuntimePermissions()
+                            val missing = missingRuntimePermissionsForOnboarding(this@MainActivity)
+                            if (missing.isNotEmpty()) {
+                                firstLaunchPermissionsLauncher.launch(missing.toTypedArray())
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         setContent {
             val screenConfig by viewModel.screenConfig.collectAsStateWithLifecycle()
@@ -98,6 +150,7 @@ class MainActivity : ComponentActivity() {
             val micPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) { granted ->
+                viewModel.markPermissionsUpdated()
                 if (granted) {
                     viewModel.toggleVoiceInput()
                 } else {
@@ -108,26 +161,11 @@ class MainActivity : ComponentActivity() {
             val voiceModeMicPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) { granted ->
+                viewModel.markPermissionsUpdated()
                 if (granted) {
                     viewModel.startInAppVoiceMode()
                 } else {
                     viewModel.showBanner("Microphone permission is needed for Voice Mode.")
-                }
-            }
-
-            val notificationPermLauncher = rememberLauncherForActivityResult(
-                ActivityResultContracts.RequestPermission()
-            ) { /* optional notification permission */ }
-
-            LaunchedEffect(Unit) {
-                if (!isVoiceOnlyUiActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val hasNotif = ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (!hasNotif) {
-                        notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
                 }
             }
 
@@ -294,7 +332,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 OverlayType.PERMISSION_ONBOARDING -> PermissionOnboardingSheet(
                                     viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
+                                    onClose = { viewModel.completePermissionOnboarding() }
                                 )
                                 OverlayType.NONE -> Unit
                         }

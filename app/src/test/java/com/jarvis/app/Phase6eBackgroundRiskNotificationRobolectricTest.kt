@@ -686,4 +686,86 @@ class Phase6eBackgroundRiskNotificationRobolectricTest {
         assertTrue(marathiReply.contains("Aarav"))
         assertTrue(marathiReply.contains("नोटिफिकेशन्स"))
     }
+
+    @Test
+    fun `inbox style notifications hinglish read kar sake phrases and multi step notification check work locally with otp filtering`() = runBlocking {
+        installPackageLabel("com.google.android.gm", "Gmail")
+        installPackageLabel("com.whatsapp", "WhatsApp")
+        val listener = Robolectric.buildService(JarvisNotificationListener::class.java).create().get()
+        listener.onListenerConnected()
+
+        val inboxNotification = Notification.Builder(app)
+            .setContentTitle("Inbox (2 new emails)")
+            .setStyle(
+                Notification.InboxStyle()
+                    .addLine("Neha: Q4 Deck approved")
+                    .addLine("Dev: Build green on main")
+            )
+            .setSmallIcon(R.drawable.ic_stat_jarvis)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .build()
+        val otpInboxNotification = Notification.Builder(app)
+            .setContentTitle("Security Alert")
+            .setContentText("Your OTP is 774411")
+            .setStyle(
+                Notification.InboxStyle()
+                    .addLine("Use code soon")
+            )
+            .setSmallIcon(R.drawable.ic_stat_jarvis)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .build()
+
+        JarvisNotificationListener.activeNotificationsProviderForTest = {
+            arrayOf(
+                StatusBarNotification(
+                    "com.google.android.gm",
+                    "com.google.android.gm",
+                    101,
+                    null,
+                    1000,
+                    0,
+                    0,
+                    inboxNotification,
+                    android.os.Process.myUserHandle(),
+                    9000L
+                ),
+                StatusBarNotification(
+                    "com.whatsapp",
+                    "com.whatsapp",
+                    102,
+                    null,
+                    1000,
+                    0,
+                    0,
+                    otpInboxNotification,
+                    android.os.Process.myUserHandle(),
+                    8000L
+                )
+            )
+        }
+
+        val phr1 = DirectCommandMatcher.match("notifications read kar sake") as? DirectActionMatch.ToolCall
+        assertNotNull(phr1)
+        assertEquals("read_notifications", phr1!!.toolName)
+
+        val phr2 = DirectCommandMatcher.match("koi notification aaya hai?") as? DirectActionMatch.ToolCall
+        assertNotNull(phr2)
+        assertEquals("read_notifications", phr2!!.toolName)
+
+        val phr3 = DirectCommandMatcher.match("Gmail ka notifications read kar sake") as? DirectActionMatch.ToolCall
+        assertNotNull(phr3)
+        assertEquals("read_notifications", phr3!!.toolName)
+        assertEquals("Gmail", phr3.args["app"])
+
+        val events = orchestrator.executeTurn(
+            rawUserInput = "notifications read kar sake",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = BrainConfig(activeProvider = "auto")
+        ).toList()
+        val reply = events.filterIsInstance<TurnProgressEvent.Finished>().first().replyText
+        assertTrue("Expected InboxStyle line in reply, got: $reply", reply.contains("Neha: Q4 Deck approved"))
+        assertTrue(reply.contains("Dev: Build green on main"))
+        assertFalse("OTP must remain filtered even with InboxStyle", reply.contains("774411"))
+    }
 }

@@ -53,12 +53,14 @@ import com.jarvis.app.platform.JarvisAccessibilityService
 import com.jarvis.app.platform.MatchedUiElement
 import com.jarvis.app.platform.NodeBounds
 import com.jarvis.app.platform.RemotePcClient
+import com.jarvis.app.platform.ResolvedAppInfo
 import com.jarvis.app.platform.ScreenInteractionStatus
 import com.jarvis.app.platform.ScreenReadResult
 import com.jarvis.app.platform.ScreenReaderEngine
 import com.jarvis.app.platform.ScreenSnapshot
 import com.jarvis.app.platform.ScrollUiResult
 import com.jarvis.app.platform.TvControlClient
+import com.jarvis.app.platform.TypeTextInspectionCandidate
 import com.jarvis.app.platform.TypeTextPrecheckOutcome
 import com.jarvis.app.platform.TypeTextResult
 import com.jarvis.app.platform.UiElementQuery
@@ -892,5 +894,167 @@ class Phase6bLocalAutomationRobolectricTest {
         assertEquals("Read-only find recovery must not trigger click", 0, clickCount)
         assertTrue(fin.replyText.contains("Dynamic recovery attempts used: 1/2"))
         assertFalse(executor.taskContextStore.hasActiveTask())
+    }
+
+    @Test
+    fun `6b-10 universal app search in any installed app or foreground search bar and screen-read-then-click run locally without AI quota`() = runBlocking {
+        registerLaunchableApp("com.whatsapp", "WhatsApp")
+        registerLaunchableApp("in.amazon.mShop.android.shopping", "Amazon")
+        connectService()
+
+        var plannerPkg = ""
+        val planner = LocalDeviceTaskPlanner(
+            capabilityRegistry = DeviceCapabilityRegistry(app),
+            appResolver = { name ->
+                when (name.lowercase()) {
+                    "whatsapp" -> ResolvedAppInfo("com.whatsapp", "WhatsApp")
+                    "amazon" -> ResolvedAppInfo("in.amazon.mShop.android.shopping", "Amazon")
+                    else -> null
+                }
+            }
+        )
+
+        // 1. Named installed apps ("WhatsApp me Rahul search karo", "search shoes in Amazon")
+        val waPlan = planner.planFromUserRequest("WhatsApp me Rahul search karo")
+        assertTrue("Expected WhatsApp search plan, got $waPlan", waPlan is LocalTaskPlanResult.Planned)
+        val waSteps = (waPlan as LocalTaskPlanResult.Planned).plan.steps
+        assertEquals(listOf(LocalTaskAction.OPEN_APP, LocalTaskAction.APP_SEARCH), waSteps.map { it.action })
+        assertEquals("com.whatsapp", waSteps[1].expectedPackage)
+        assertEquals("Rahul", waSteps[1].args["query"])
+
+        val amzPlan = planner.planFromUserRequest("search shoes in Amazon")
+        assertTrue("Expected Amazon search plan, got $amzPlan", amzPlan is LocalTaskPlanResult.Planned)
+        val amzSteps = (amzPlan as LocalTaskPlanResult.Planned).plan.steps
+        assertEquals(listOf(LocalTaskAction.OPEN_APP, LocalTaskAction.APP_SEARCH), amzSteps.map { it.action })
+        assertEquals("in.amazon.mShop.android.shopping", amzSteps[1].expectedPackage)
+        assertEquals("shoes", amzSteps[1].args["query"])
+
+        // 2. Active foreground search bar ("search bar me songs search karo")
+        val fgPlan = planner.planFromUserRequest("search bar me songs search karo")
+        assertTrue("Expected foreground search plan, got $fgPlan", fgPlan is LocalTaskPlanResult.Planned)
+        val fgSteps = (fgPlan as LocalTaskPlanResult.Planned).plan.steps
+        assertEquals(listOf(LocalTaskAction.APP_SEARCH), fgSteps.map { it.action })
+        assertEquals("songs", fgSteps[0].args["query"])
+
+        // 3. Conjunctive screen read + click ("screen read karke Save par click karo")
+        val screenClickPlan = planner.planFromUserRequest("screen read karke Save par click karo")
+        assertTrue("Expected screen-read-then-click plan, got $screenClickPlan", screenClickPlan is LocalTaskPlanResult.Planned)
+        val scSteps = (screenClickPlan as LocalTaskPlanResult.Planned).plan.steps
+        assertEquals(listOf(LocalTaskAction.READ_SCREEN, LocalTaskAction.CLICK_UI_ELEMENT), scSteps.map { it.action })
+        assertEquals("Save", scSteps[1].args["text"])
+
+        // 4. End-to-end execution of foreground search bar + screen read & click with zero AI calls
+        var searchOpened = false
+        var typedSearchQuery = ""
+        var clickedSave = false
+
+        val screenBridge = object : AccessibilityScreenReaderBridge {
+            override suspend fun readScreen(): ScreenReadResult {
+                return if (!searchOpened) {
+                    ScreenReadResult.Success(
+                        snapshotOf(
+                            "com.whatsapp",
+                            nodeSnap(index = 0, pkg = "com.whatsapp", contentDesc = "Search", clickable = true),
+                            nodeSnap(index = 1, pkg = "com.whatsapp", text = "Save", clickable = true)
+                        )
+                    )
+                } else {
+                    ScreenReadResult.Success(
+                        snapshotOf(
+                            "com.whatsapp",
+                            nodeSnap(
+                                index = 0,
+                                pkg = "com.whatsapp",
+                                text = typedSearchQuery,
+                                hint = "Search chats",
+                                viewId = "com.whatsapp:id/search_src_text",
+                                editable = true,
+                                clickable = true
+                            ),
+                            nodeSnap(
+                                index = 1,
+                                pkg = "com.whatsapp",
+                                text = if (clickedSave) "Saved" else "Save",
+                                clickable = !clickedSave
+                            )
+                        )
+                    )
+                }
+            }
+        }
+        val interactionBridge = object : AccessibilityInteractionBridge {
+            override suspend fun findElements(query: UiElementQuery): FindUiElementsResult =
+                FindUiElementsResult(ScreenInteractionStatus.NOT_FOUND, "n/a", "com.whatsapp")
+
+            override suspend fun inspectForClick(query: UiElementQuery): ClickPrecheckOutcome {
+                val label = query.contentDescription.ifBlank { query.text }.ifBlank { "Target" }
+                return ClickPrecheckOutcome.Ready(
+                    ClickInspectionCandidate(
+                        packageName = "com.whatsapp",
+                        fingerprint = "fp_$label",
+                        displayLabel = label,
+                        viewId = "btn_$label",
+                        className = "android.widget.Button",
+                        usedAncestor = false,
+                        isSensitive = false
+                    )
+                )
+            }
+
+            override suspend fun clickElement(query: UiElementQuery): ClickUiElementResult {
+                if (query.contentDescription.equals("Search", ignoreCase = true)) {
+                    searchOpened = true
+                    return ClickUiElementResult(ScreenInteractionStatus.SUCCESS, "Opened Search", "com.whatsapp", "fp_Search")
+                }
+                if (query.text.equals("Save", ignoreCase = true)) {
+                    clickedSave = true
+                    return ClickUiElementResult(ScreenInteractionStatus.SUCCESS, "Clicked Save", "com.whatsapp", "fp_Save")
+                }
+                return ClickUiElementResult(ScreenInteractionStatus.NOT_FOUND, "Not found", "com.whatsapp")
+            }
+
+            override suspend fun inspectForTypeText(query: UiElementQuery, textToEnter: String) =
+                TypeTextPrecheckOutcome.Ready(
+                    TypeTextInspectionCandidate(
+                        packageName = "com.whatsapp",
+                        fingerprint = "fp_search_input",
+                        displayLabel = "Search chats",
+                        viewId = "com.whatsapp:id/search_src_text",
+                        className = "android.widget.EditText",
+                        isSensitive = false
+                    )
+                )
+
+            override suspend fun typeText(query: UiElementQuery, textToEnter: String): TypeTextResult {
+                typedSearchQuery = textToEnter
+                return TypeTextResult(
+                    status = ScreenInteractionStatus.SUCCESS,
+                    message = "Typed '$textToEnter'",
+                    packageName = "com.whatsapp",
+                    fieldLabel = "Search chats",
+                    fingerprint = "fp_search_input_updated",
+                    verified = true,
+                    submitted = true
+                )
+            }
+
+            override suspend fun scrollContainer(query: UiElementQuery, direction: String) =
+                ScrollUiResult(ScreenInteractionStatus.SUCCESS, "Scrolled", direction, "com.whatsapp")
+        }
+
+        val spyAi = SpyFirebaseAiService(available = true)
+        val (_, orch) = buildOrchestrator(spyAi = spyAi, screenBridge = screenBridge, interactionBridge = interactionBridge)
+
+        val searchFin = orch.executeTurn("search bar me Rahul search karo", null, emptyList(), BrainConfig())
+            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse("Expected foreground search to succeed, got: ${searchFin.replyText}", searchFin.isError)
+        assertTrue(searchOpened)
+        assertEquals("Rahul", typedSearchQuery)
+
+        val readClickFin = orch.executeTurn("screen read karke Save par click karo", null, emptyList(), BrainConfig())
+            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse("Expected screen-read-then-click to succeed, got: ${readClickFin.replyText}", readClickFin.isError)
+        assertTrue(clickedSave)
+        assertEquals(0, spyAi.streamCalls.get())
     }
 }

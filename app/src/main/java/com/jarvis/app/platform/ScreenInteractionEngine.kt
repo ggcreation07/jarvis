@@ -1623,7 +1623,7 @@ class ScreenInteractionEngine(
             }
             val safeSearchButtonPaths = mutableListOf<List<Int>>()
             val blockedActionPattern = Regex("\\b(send|pay|buy|purchase|delete|remove|confirm|login|sign\\s*in|post|publish|checkout|order|install|uninstall)\\b")
-            val searchButtonPattern = Regex("^(?:search|go|search_go_btn|search_button|submit_search|action_search|ime_search|go_button|search\\s+icon|search\\s+youtube|search\\s+google\\s+play)$")
+            val searchButtonPattern = Regex("^(?:search|go|find|submit|enter|search_btn|btn_search|search_go_btn|search_button|search_submit|submit_search|action_search|ime_search|go_btn|go_button|search\\s+icon|search\\s+youtube|search\\s+google\\s+play)$")
 
             var visited = 0
             fun scan(node: AccessibilityNodeInfo, depth: Int, path: List<Int>) {
@@ -1640,12 +1640,19 @@ class ScreenInteractionEngine(
                         val normId = SensitiveUiActionPolicy.normalizeForMatch(snap.viewId)
                         val combined = listOf(normText, normDesc, normId).filter { it.isNotBlank() }.joinToString(" ")
                         val looksDangerous = blockedActionPattern.containsMatchIn(combined) ||
-                            SensitiveUiActionPolicy.isSensitiveText(snap.text, snap.contentDescription, snap.viewId, packageName = snap.packageName)
+                            SensitiveUiActionPolicy.isSensitiveText(snap.text, snap.contentDescription, snap.viewId, packageName = snap.packageName) ||
+                            combined.contains("voice search") ||
+                            combined.contains("clear search") ||
+                            combined.contains("camera search")
                         val looksSafeSearchBtn = searchButtonPattern.matches(normText) ||
                             searchButtonPattern.matches(normDesc) ||
                             searchButtonPattern.matches(normId) ||
                             normId.endsWith("search_go_btn") ||
-                            normId.endsWith("search_button")
+                            normId.endsWith("search_button") ||
+                            normId.endsWith("search_btn") ||
+                            normId.endsWith("btn_search") ||
+                            normId.endsWith("search_submit") ||
+                            (snap.bounds.top in 0..400 && (normDesc.startsWith("search ") || normText.startsWith("search ")))
                         if (!looksDangerous && looksSafeSearchBtn) {
                             safeSearchButtonPaths.add(path)
                         }
@@ -1962,8 +1969,10 @@ class ScreenInteractionEngine(
             val textMatched = when {
                 snap.text.equals(qText, ignoreCase = true) -> MatchQuality.EXACT
                 snap.text.contains(qText, ignoreCase = true) -> MatchQuality.PARTIAL
-                inWebView && snap.text.isBlank() && snap.contentDescription.equals(qText, ignoreCase = true) -> MatchQuality.EXACT
-                inWebView && snap.text.isBlank() && snap.contentDescription.contains(qText, ignoreCase = true) -> MatchQuality.PARTIAL
+                snap.text.isBlank() && query.contentDescription.isBlank() &&
+                    snap.contentDescription.equals(qText, ignoreCase = true) -> MatchQuality.EXACT
+                snap.text.isBlank() && query.contentDescription.isBlank() &&
+                    snap.contentDescription.contains(qText, ignoreCase = true) -> MatchQuality.PARTIAL
                 else -> MatchQuality.NONE
             }
             if (textMatched == MatchQuality.NONE) return MatchQuality.NONE

@@ -113,7 +113,8 @@ data class ScreenConfig(
     val collapsedCards: Set<String> = setOf("device", "battery", "network", "log"),
     val topBarButtons: List<String> = DEFAULT_TOP_BAR_BUTTONS,
     val customPresets: List<CustomLookPreset> = emptyList(),
-    val quickStartCompleted: Boolean = false
+    val quickStartCompleted: Boolean = false,
+    val permissionOnboardingCompleted: Boolean = false
 )
 
 @Immutable

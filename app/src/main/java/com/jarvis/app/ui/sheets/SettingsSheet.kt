@@ -117,10 +117,6 @@ fun SettingsSheet(
         if (granted) viewModel.refreshTelemetryAndWeather()
     }
 
-    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) viewModel.showBanner("Microphone permission granted.")
-    }
-
     BackHandler(onBack = onClose)
 
     val matches: (String) -> Boolean = { title ->
@@ -463,36 +459,7 @@ fun SettingsSheet(
 
                 if (matches("Voice Speech Microphone TTS Mute Wake")) {
                     item {
-                        SectionCard("Voice & Audio & Permissions") {
-                            val hasMic = remember(telemetry) {
-                                android.content.pm.PackageManager.PERMISSION_GRANTED == androidx.core.content.ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                )
-                            }
-                            Text(
-                                text = "Microphone Permission: ${if (hasMic) "Granted" else "Not Granted"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (hasMic) hud.success else hud.danger
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (!hasMic) {
-                                    Button(
-                                        onClick = { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background)
-                                    ) {
-                                        Text("Request Mic")
-                                    }
-                                } else {
-                                    OutlinedButton(onClick = { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) }) {
-                                        Text("Re-request Mic")
-                                    }
-                                }
-                                OutlinedButton(onClick = { viewModel.openDefaultAssistantSettings() }) {
-                                    Text("Default Assistant Settings")
-                                }
-                            }
-
+                        SectionCard("Voice & Audio") {
                             Text(
                                 text = "Speech recognition: ${if (viewModel.voiceController.isSpeechRecognitionAvailable()) "Available" else "Unavailable on device"}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -719,21 +686,15 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("Interface Customize Quick Start Onboarding")) {
+                if (matches("Interface Customize Quick Start")) {
                     item {
-                        SectionCard("Interface & Permissions") {
+                        SectionCard("Interface") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.CUSTOMIZE) }) {
                                     Text("Customize HUD")
                                 }
                                 OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.QUICK_START) }) {
                                     Text("Quick Start")
-                                }
-                                OutlinedButton(
-                                    onClick = { viewModel.openOverlay(OverlayType.PERMISSION_ONBOARDING) },
-                                    modifier = Modifier.testTag("settings_open_onboarding_button")
-                                ) {
-                                    Text("Permission Onboarding")
                                 }
                             }
                         }

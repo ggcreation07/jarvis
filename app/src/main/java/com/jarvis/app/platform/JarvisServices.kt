@@ -284,17 +284,43 @@ class JarvisNotificationListener : NotificationListenerService() {
 
             val extras = n.extras
             val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
-            val title = (style?.conversationTitle ?: extras?.getCharSequence(Notification.EXTRA_TITLE))
+            val title = (style?.conversationTitle
+                ?: extras?.getCharSequence(Notification.EXTRA_TITLE)
+                ?: extras?.getCharSequence(Notification.EXTRA_TITLE_BIG))
                 ?.toString().orEmpty().trim()
             val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty().trim()
-            val rawText = if (style != null && style.messages.isNotEmpty()) {
-                style.messages.takeLast(2).joinToString(" | ") { it.text?.toString().orEmpty() }
-            } else {
-                (extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)
-                    ?: extras?.getCharSequence(Notification.EXTRA_TEXT))?.toString().orEmpty().trim()
+            val summaryText = extras?.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString().orEmpty().trim()
+            val inboxLines = extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+                ?.take(3)
+                .orEmpty()
+            val messagingLines = style?.messages
+                ?.takeLast(2)
+                ?.mapNotNull { msg ->
+                    val body = msg.text?.toString()?.trim().orEmpty()
+                    if (body.isBlank()) {
+                        null
+                    } else {
+                        val sender = msg.person?.name?.toString()?.trim().orEmpty()
+                        if (sender.isNotBlank()) "$sender: $body" else body
+                    }
+                }
+                .orEmpty()
+            val extraBigOrText = (extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                ?: extras?.getCharSequence(Notification.EXTRA_TEXT))?.toString().orEmpty().trim()
+            val ticker = n.tickerText?.toString().orEmpty().trim()
+            val rawText = when {
+                messagingLines.isNotEmpty() -> messagingLines.joinToString(" | ")
+                inboxLines.isNotEmpty() -> inboxLines.joinToString(" | ")
+                extraBigOrText.isNotBlank() -> extraBigOrText
+                summaryText.isNotBlank() -> summaryText
+                else -> ticker
             }
 
-            if (NotificationSensitivityFilter.isSensitive(title, rawText, subText, n.visibility)) {
+            val combinedMeta = listOf(subText, summaryText, extraBigOrText, ticker)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            if (NotificationSensitivityFilter.isSensitive(title, rawText, combinedMeta, n.visibility)) {
                 hiddenSensitiveCount += 1
                 continue
             }

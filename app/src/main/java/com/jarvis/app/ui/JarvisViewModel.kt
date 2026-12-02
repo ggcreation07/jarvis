@@ -90,6 +90,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val qrResultBitmap: StateFlow<Bitmap?> get() = runtime.qrResultBitmap
     val clipboardPreview: StateFlow<String> get() = runtime.clipboardPreview
     val remoteConnectionStatus: StateFlow<String> get() = runtime.remoteConnectionStatus
+    val firstLaunchPermissionSetupNeeded: StateFlow<Boolean?> get() = runtime.firstLaunchPermissionSetupNeeded
+    val permissionRefreshTick: StateFlow<Int> get() = runtime.permissionRefreshTick
 
     fun deviceIdentity(): DeviceIdentityManager.Info = runtime.deviceIdentity()
 
@@ -104,6 +106,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshServiceStatus() = runtime.refreshServiceStatus()
 
     fun reconnectServices() = runtime.reconnectServices()
+
+    fun hasAutoPromptedRuntimePermissions(): Boolean = runtime.hasAutoPromptedRuntimePermissions
+
+    fun markAutoPromptedRuntimePermissions() {
+        runtime.hasAutoPromptedRuntimePermissions = true
+    }
+
+    fun completePermissionOnboarding() = runtime.completePermissionOnboarding()
+
+    fun markPermissionsUpdated() = runtime.markPermissionsUpdated()
 
     fun refreshTelemetryAndWeather() = runtime.refreshTelemetryAndWeather()
 
@@ -260,6 +272,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun openAccessibilitySettings() = runtime.openAccessibilitySettings()
 
     fun openDefaultAssistantSettings() = runtime.openDefaultAssistantSettings()
+
+    fun openDndPolicySettings() = runtime.openDndPolicySettings()
 
     fun openAppDetailsSettings() = runtime.openAppDetailsSettings()
 

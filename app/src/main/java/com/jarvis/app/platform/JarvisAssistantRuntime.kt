@@ -256,6 +256,15 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
     private val _remoteConnectionStatus = MutableStateFlow("Not connected")
     val remoteConnectionStatus: StateFlow<String> = _remoteConnectionStatus.asStateFlow()
 
+    private val _firstLaunchPermissionSetupNeeded = MutableStateFlow<Boolean?>(null)
+    val firstLaunchPermissionSetupNeeded: StateFlow<Boolean?> = _firstLaunchPermissionSetupNeeded.asStateFlow()
+
+    private val _permissionRefreshTick = MutableStateFlow(0)
+    val permissionRefreshTick: StateFlow<Int> = _permissionRefreshTick.asStateFlow()
+
+    @Volatile
+    var hasAutoPromptedRuntimePermissions: Boolean = false
+
     private var activeTurnJob: Job? = null
     private var followUpListenJob: Job? = null
     @Volatile
@@ -293,6 +302,8 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
 
     init {
         runtimeScope.launch {
+            val initialScreen = configStore.getScreenConfigOnce()
+            _firstLaunchPermissionSetupNeeded.value = !initialScreen.permissionOnboardingCompleted
             val (savedText, savedPage) = configStore.loadReadingSession()
             if (savedText.isNotBlank()) {
                 _readingText.value = savedText
@@ -466,14 +477,30 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         _activeOverlay.value = type
         if (type == OverlayType.SKILLS) {
             _clipboardPreview.value = deviceController.readClipboard()
-        } else if (type == OverlayType.SETTINGS) {
+        } else if (type == OverlayType.SETTINGS || type == OverlayType.PERMISSION_ONBOARDING) {
             refreshServiceStatus()
-            _quotaSnapshots.value = byoAiClient.allQuotaSnapshots()
+            if (type == OverlayType.SETTINGS) {
+                _quotaSnapshots.value = byoAiClient.allQuotaSnapshots()
+            }
         }
     }
 
     fun closeOverlay() {
         _activeOverlay.value = OverlayType.NONE
+    }
+
+    fun completePermissionOnboarding() {
+        _firstLaunchPermissionSetupNeeded.value = false
+        updateScreen { it.copy(permissionOnboardingCompleted = true) }
+        if (_activeOverlay.value == OverlayType.PERMISSION_ONBOARDING) {
+            _activeOverlay.value = OverlayType.NONE
+        }
+    }
+
+    fun markPermissionsUpdated() {
+        _permissionRefreshTick.value = _permissionRefreshTick.value + 1
+        refreshServiceStatus(attemptSafeReconnect = true)
+        refreshCalendarIfEnabled()
     }
 
     fun consumeBanner() {
@@ -502,6 +529,7 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         _notificationLastError.value = notifDiag.lastConnectionError
 
         capabilityRegistry.refresh(voiceController.isTtsReady())
+        _permissionRefreshTick.value = _permissionRefreshTick.value + 1
     }
 
     fun reconnectServices() {
@@ -1416,7 +1444,12 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
     }
 
     fun resetScreenDefaults() {
-        updateScreen { ScreenConfig(quickStartCompleted = it.quickStartCompleted) }
+        updateScreen {
+            ScreenConfig(
+                quickStartCompleted = it.quickStartCompleted,
+                permissionOnboardingCompleted = it.permissionOnboardingCompleted
+            )
+        }
     }
 
     private val brainUpdateMutex = Mutex()
@@ -1786,6 +1819,13 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
 
     fun openDefaultAssistantSettings() {
         deviceController.openDefaultAssistantSettings()
+    }
+
+    fun openDndPolicySettings() {
+        deviceController.openSettingsScreen(
+            Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS,
+            "Do Not Disturb Access Settings"
+        )
     }
 
     fun openAppDetailsSettings() {

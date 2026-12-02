@@ -233,12 +233,12 @@ class LocalDeviceCommandEngine(
     }
 
     private fun matchReadScreen(cleaned: String, lower: String): LocalCommandMatch.ToolCommand? {
-        val matched = Regex("^(?:read|inspect|scan|check) (?:the )?(?:active |current |visible )?screen$").matches(lower) ||
-            Regex("^what(?:'s| is) on (?:the )?(?:my )?screen$").matches(lower) ||
-            Regex("^screen (?:padho|read karo|batao|dikhao)$").matches(lower) ||
-            Regex("^screen (?:pe|par) kya hai$").matches(lower) ||
-            Regex("^स्क्रीन (?:पढ़ो|पढ़ें|बताओ|दिखाओ|वाच|वाचा|सांग|दाखवा)$").matches(cleaned) ||
-            Regex("^स्क्रीन(?: पर|वर) (?:क्या|काय) (?:है|आहे)$").matches(cleaned)
+        val matched = Regex("^(?:read|inspect|scan|check) (?:the |my )?(?:active |current |visible )?(?:screen|content|visible content|screen content)$").matches(lower) ||
+            Regex("^what(?:'s| is) on (?:the |my )?(?:active |current )?screen$").matches(lower) ||
+            Regex("^screen (?:ko )?(?:padho|padh|read karo|read kar|read kar do|read kar sake|read kar sakte|batao|dikhao)$").matches(lower) ||
+            Regex("^screen (?:pe|par) kya (?:hai|likha hai)$").matches(lower) ||
+            Regex("^स्क्रीन (?:को )?(?:पढ़ो|पढ़ें|पढ़|बताओ|दिखाओ|रीड करो|वाच|वाचा|सांग|दाखवा)$").matches(cleaned) ||
+            Regex("^स्क्रीन(?: पर|वर) (?:क्या|काय)(?: लिखा)? (?:है|आहे)$").matches(cleaned)
         if (!matched) return null
         return LocalCommandMatch.ToolCommand(
             toolName = "read_screen",
@@ -367,11 +367,15 @@ class LocalDeviceCommandEngine(
     private fun matchClickUiElement(cleaned: String): LocalCommandMatch.ToolCommand? {
         val rawTarget = Regex("^(?:click|tap|press|select) (?:on )?(?:the )?(.+)$", RegexOption.IGNORE_CASE)
             .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:par|pe) (?:click|tap) (?:karo|kar)$", RegexOption.IGNORE_CASE)
+            ?: Regex("^(.+?) (?:par|pe|ko) (?:click|tap|press) (?:karo|kar|kar do|kar de|kar sake)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:dabao|daba do)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^(?:click|tap) (?:karo|kar) (.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:पर|पे) (?:क्लिक|टैप) (?:करो|कर|करें|दो)$")
+            ?: Regex("^(.+?) (?:पर|पे|को) (?:क्लिक|टैप|प्रेस) (?:करो|कर|करें|दो|कर दो)$")
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:दबाओ|दबा दो)$")
                 .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^क्लिक करो (.+)$")
                 .find(cleaned)?.groupValues?.get(1)

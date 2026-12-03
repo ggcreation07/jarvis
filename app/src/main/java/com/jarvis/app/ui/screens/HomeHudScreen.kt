@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Checklist
@@ -154,7 +155,6 @@ fun HomeHudScreen(
                     onOpenTasks = { viewModel.openOverlay(OverlayType.TASKS_ACTIVITY) },
                     onOpenRemote = { viewModel.openOverlay(OverlayType.REMOTE_PC) },
                     onOpenPalette = { viewModel.openOverlay(OverlayType.COMMAND_PALETTE) },
-                    onOpenCustomize = { viewModel.openOverlay(OverlayType.CUSTOMIZE) },
                     onOpenSettings = { viewModel.openOverlay(OverlayType.SETTINGS) },
                     onOpenPower = { viewModel.openOverlay(OverlayType.DEVICE_POWER) }
                 )
@@ -173,7 +173,8 @@ fun HomeHudScreen(
                         }
                     },
                     onOpenSkills = { viewModel.openOverlay(OverlayType.SKILLS) },
-                    onOpenCapabilities = { viewModel.openOverlay(OverlayType.CAPABILITIES) }
+                    onOpenCapabilities = { viewModel.openOverlay(OverlayType.CAPABILITIES) },
+                    onOpenMap = { viewModel.openOverlay(OverlayType.MAP) }
                 )
             }
         ) { innerPadding ->
@@ -343,7 +344,6 @@ private fun HomeTopBar(
     onOpenTasks: () -> Unit,
     onOpenRemote: () -> Unit,
     onOpenPalette: () -> Unit,
-    onOpenCustomize: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPower: () -> Unit
 ) {
@@ -423,18 +423,6 @@ private fun HomeTopBar(
                     Icon(
                         Icons.Rounded.Search,
                         contentDescription = stringResource(R.string.cd_open_search),
-                        tint = hud.textSecondary
-                    )
-                }
-            }
-            if ("customize" in topBarButtons) {
-                IconButton(
-                    onClick = onOpenCustomize,
-                    modifier = Modifier.testTag("top_customize_button")
-                ) {
-                    Icon(
-                        Icons.Rounded.Palette,
-                        contentDescription = stringResource(R.string.cd_open_customize),
                         tint = hud.textSecondary
                     )
                 }
@@ -700,7 +688,8 @@ private fun HomeFloatingBottomNav(
     onOpenMemory: () -> Unit,
     onMicClick: () -> Unit,
     onOpenSkills: () -> Unit,
-    onOpenCapabilities: () -> Unit
+    onOpenCapabilities: () -> Unit,
+    onOpenMap: () -> Unit
 ) {
     val hud = LocalJarvisColors.current
     Box(
@@ -744,11 +733,11 @@ private fun HomeFloatingBottomNav(
                 )
                 Spacer(Modifier.width(72.dp))
                 BottomNavItem(
-                    icon = Icons.Rounded.AutoAwesome,
-                    label = "Skills",
-                    contentDesc = stringResource(R.string.cd_open_skills),
-                    tag = "nav_skills",
-                    onClick = onOpenSkills,
+                    icon = Icons.Rounded.Explore,
+                    label = "Map & Bike",
+                    contentDesc = "Tactical Map & Splendor BLE",
+                    tag = "nav_map",
+                    onClick = onOpenMap,
                     modifier = Modifier.weight(1f)
                 )
                 BottomNavItem(

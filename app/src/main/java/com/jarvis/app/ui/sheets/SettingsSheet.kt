@@ -686,17 +686,59 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("Interface Customize Quick Start")) {
+                if (matches("Interface Quick Start")) {
                     item {
                         SectionCard("Interface") {
+                            OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.QUICK_START) }) {
+                                Text("Quick Start")
+                            }
+                        }
+                    }
+                }
+
+                if (matches("Bike Splendor Bluetooth Hero Speed GPS Navigation")) {
+                    item {
+                        SectionCard("Hero Splendor XTEC 2.0 (Bluetooth & Speedometer)") {
+                            var bikeMac by remember(brain.bikeBluetoothAddress) { mutableStateOf(brain.bikeBluetoothAddress) }
+                            Text(
+                                text = "Paired Bike: ${brain.bikeName}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = hud.textPrimary
+                            )
+                            OutlinedTextField(
+                                value = bikeMac,
+                                onValueChange = { bikeMac = it },
+                                label = { Text("Bike Bluetooth MAC Address") },
+                                placeholder = { Text("88:54:6B:40:CF:F6") },
+                                singleLine = true,
+                                colors = hudTextFieldColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_bike_mac_input")
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.CUSTOMIZE) }) {
-                                    Text("Customize HUD")
+                                Button(
+                                    onClick = {
+                                        viewModel.updateBrain { it.copy(bikeBluetoothAddress = bikeMac.trim()) }
+                                        viewModel.showBanner("Saved Bike Address: ${bikeMac.trim()}")
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
+                                    modifier = Modifier.testTag("settings_save_bike_mac_button")
+                                ) {
+                                    Text("Save Address")
                                 }
-                                OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.QUICK_START) }) {
-                                    Text("Quick Start")
+                                OutlinedButton(
+                                    onClick = { viewModel.openOverlay(OverlayType.MAP) },
+                                    modifier = Modifier.testTag("settings_open_bike_dashboard")
+                                ) {
+                                    Text("Open Bike Dashboard")
                                 }
                             }
+                            Text(
+                                text = "Note: Phone connects to both earbuds and bike Bluetooth simultaneously. JARVIS provides GPS speedometer, turn-by-turn navigation, and overspeed alerts (>45 km/h) directly.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = hud.textSecondary
+                            )
                         }
                     }
                 }

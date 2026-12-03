@@ -389,6 +389,21 @@ open class FirebaseAiService {
         return list
     }
 
+    private fun normalizeAiException(e: Throwable): Exception {
+        val msg = e.localizedMessage ?: e.message ?: ""
+        if (msg.contains("firebasevertexai.googleapis.com", ignoreCase = true) ||
+            msg.contains("Vertex AI in Firebase API", ignoreCase = true)
+        ) {
+            return Exception(
+                "Firebase AI requires the Vertex AI in Firebase API (firebasevertexai.googleapis.com) to be enabled in your Firebase project. " +
+                    "Please visit the Firebase Console at https://console.firebase.google.com/project/jarvis-ai-19fcb/ailogic and click 'Get started'. " +
+                    "(Local device controls and notifications work offline without AI.)",
+                e
+            )
+        }
+        return if (e is Exception) e else Exception(msg, e)
+    }
+
     open fun streamWithTools(
         modelName: String,
         systemPrompt: String,
@@ -406,12 +421,16 @@ open class FirebaseAiService {
             )
         }
         val declarations = buildToolDeclarations(pcPaired, tvPaired)
-        val model = Firebase.ai.generativeModel(
-            modelName = selectedModel,
-            systemInstruction = content { text(systemPrompt) },
-            tools = listOf(Tool.functionDeclarations(declarations)),
-            toolConfig = buildToolConfig(declarations.isNotEmpty())
-        )
+        val model = try {
+            Firebase.ai.generativeModel(
+                modelName = selectedModel,
+                systemInstruction = content { text(systemPrompt) },
+                tools = listOf(Tool.functionDeclarations(declarations)),
+                toolConfig = buildToolConfig(declarations.isNotEmpty())
+            )
+        } catch (e: Exception) {
+            throw normalizeAiException(e)
+        }
 
         val chatHistory = history.takeLast(12).map { (role, text) ->
             content(if (role == "assistant") "model" else "user") { text(text) }
@@ -436,7 +455,7 @@ open class FirebaseAiService {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Firebase AI generate error", e)
-                throw e
+                throw normalizeAiException(e)
             }
 
             val functionCalls = extractFunctionCalls(response)
@@ -509,13 +528,18 @@ open class FirebaseAiService {
     }
 
     suspend fun generateImage(prompt: String): Bitmap {
-        return withTimeout(AI_TIMEOUT_MS) {
-            val response = imageModel.generateContent(prompt)
-            val part = response.candidates.firstOrNull()
-                ?.content?.parts
-                ?.filterIsInstance<com.google.firebase.ai.type.ImagePart>()
-                ?.firstOrNull()
-            part?.image ?: throw IllegalStateException("No image was returned by the model.")
+        return try {
+            withTimeout(AI_TIMEOUT_MS) {
+                val response = imageModel.generateContent(prompt)
+                val part = response.candidates.firstOrNull()
+                    ?.content?.parts
+                    ?.filterIsInstance<com.google.firebase.ai.type.ImagePart>()
+                    ?.firstOrNull()
+                part?.image ?: throw IllegalStateException("No image was returned by the model.")
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            throw normalizeAiException(e)
         }
     }
 

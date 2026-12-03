@@ -433,19 +433,31 @@ class DeviceController(private val context: Context) {
     }
 
     fun openDefaultAssistantSettings(): ActionOutcome {
-        return try {
-            // ACTION_VOICE_ASSIST_SETTINGS or ACTION_MANAGE_DEFAULT_APPS_SETTINGS
-            val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            ActionOutcome(true, "Opened Default Assistant settings.")
-        } catch (_: Exception) {
+        val actions = listOf(
+            "android.settings.VOICE_ASSISTANT_SETTINGS",
+            Settings.ACTION_VOICE_INPUT_SETTINGS,
+            Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+        )
+        for (action in actions) {
             try {
-                val fallback = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
-                ActionOutcome(true, "Opened Default Apps settings.")
-            } catch (e: Exception) {
-                ActionOutcome(false, "Couldn't open Default Assistant settings: ${e.message}")
+                val intent = if (action == Settings.ACTION_APPLICATION_DETAILS_SETTINGS) {
+                    Intent(action, Uri.parse("package:${context.packageName}"))
+                } else {
+                    Intent(action)
+                }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                return ActionOutcome(true, "Opened Default Assistant settings.")
+            } catch (_: Exception) {
+                // try next
             }
+        }
+        return try {
+            val general = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(general)
+            ActionOutcome(true, "Opened Android settings.")
+        } catch (e: Exception) {
+            ActionOutcome(false, "Couldn't open Default Assistant settings: ${e.message}")
         }
     }
 

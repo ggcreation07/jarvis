@@ -1651,6 +1651,9 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.EMPTY)
                 return@launch
             }
+            if (providerId.isNotBlank()) {
+                selectProvider(providerId)
+            }
             _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.CHECKING)
             val activeClient = byoAiClientOverride ?: byoAiClient
             val verdict = activeClient.verifyKey(providerId, trimmed)
@@ -1857,12 +1860,12 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         private var INSTANCE: JarvisAssistantRuntime? = null
 
         fun getInstance(context: Context): JarvisAssistantRuntime {
-            val appCtx = context.applicationContext
+            val appCtx = context.applicationContext ?: context
             val current = INSTANCE
-            if (current != null && current.context === appCtx) return current
+            if (current != null && (current.context === appCtx || current.context == appCtx)) return current
             return synchronized(this) {
                 val synced = INSTANCE
-                if (synced != null && synced.context === appCtx) {
+                if (synced != null && (synced.context === appCtx || synced.context == appCtx)) {
                     synced
                 } else {
                     synced?.stopAssistant()

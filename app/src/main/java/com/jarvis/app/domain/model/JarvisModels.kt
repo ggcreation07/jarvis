@@ -18,7 +18,6 @@ enum class OverlayType {
     SKILLS,
     CAPABILITIES,
     HANDS_FREE,
-    CUSTOMIZE,
     SETTINGS,
     REMOTE_PC,
     REMOTE_DESKTOP,
@@ -27,7 +26,8 @@ enum class OverlayType {
     TASKS_ACTIVITY,
     ROUTINES,
     QUICK_START,
-    PERMISSION_ONBOARDING
+    PERMISSION_ONBOARDING,
+    MAP
 }
 
 @Immutable
@@ -153,7 +153,9 @@ data class BrainConfig(
     val allowVoiceFallbackWithApproval: Boolean = false,
     val elevenLabsVoiceId: String = "",
     val notificationReadingEnabled: Boolean = true,
-    val excludedNotificationPackages: Set<String> = emptySet()
+    val excludedNotificationPackages: Set<String> = emptySet(),
+    val bikeBluetoothAddress: String = "88:54:6B:40:CF:F6",
+    val bikeName: String = "Splendor XTEC 2.0"
 )
 
 @Immutable

@@ -59,9 +59,9 @@ import com.jarvis.app.ui.screens.AssistantMainScreen
 import com.jarvis.app.ui.screens.VoiceOnlyAssistantScreen
 import com.jarvis.app.ui.sheets.CapabilitiesSheet
 import com.jarvis.app.ui.sheets.CommandPaletteDialog
-import com.jarvis.app.ui.sheets.CustomizeSheet
 import com.jarvis.app.ui.sheets.DevicePowerSheet
 import com.jarvis.app.ui.sheets.HandsFreeSheet
+import com.jarvis.app.ui.sheets.MapNavigationSheet
 import com.jarvis.app.ui.sheets.MemorySheet
 import com.jarvis.app.ui.sheets.QuickStartSheet
 import com.jarvis.app.ui.sheets.PermissionOnboardingSheet
@@ -140,7 +140,7 @@ class MainActivity : ComponentActivity() {
             val isVoiceOnlyUiActive by viewModel.isVoiceOnlyUiActive.collectAsStateWithLifecycle()
             val isVoiceSessionActive by viewModel.isVoiceSessionActive.collectAsStateWithLifecycle()
             val isListening by viewModel.voiceController.isListening.collectAsStateWithLifecycle()
-            val isSpeaking by viewModel.voiceController.isSpeaking.collectAsStateWithLifecycle()
+            val isSpeaking by viewModel.voiceController.speakingLevel.collectAsStateWithLifecycle()
             val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
             val hudStatus by viewModel.hudStatus.collectAsStateWithLifecycle()
             val audioLevel by viewModel.voiceController.audioLevel.collectAsStateWithLifecycle()
@@ -202,7 +202,7 @@ class MainActivity : ComponentActivity() {
             val currentOrbState = remember(isListening, isSpeaking, isBusy, hudStatus) {
                 resolveOrbState(
                     isListening = isListening,
-                    isSpeaking = isSpeaking,
+                    isSpeaking = viewModel.voiceController.isSpeaking.value,
                     isBusy = isBusy,
                     status = hudStatus
                 )
@@ -266,75 +266,75 @@ class MainActivity : ComponentActivity() {
                                     color = hud.textPrimary
                                 )
                             }
-                    }
+                        }
                     }
 
                     AnimatedVisibility(
-                            visible = activeOverlay != OverlayType.NONE,
-                            enter = fadeIn(),
-                            exit = fadeOut()
-                        ) {
-                            when (activeOverlay) {
-                                OverlayType.CHAT -> LaunchedEffect(Unit) {
-                                    viewModel.closeOverlay()
-                                }
-                                OverlayType.MEMORY -> MemorySheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.SKILLS -> SkillsSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.CAPABILITIES -> CapabilitiesSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.HANDS_FREE -> HandsFreeSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.CUSTOMIZE -> CustomizeSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.SETTINGS -> SettingsSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.REMOTE_PC -> RemotePcAndTvSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.REMOTE_DESKTOP -> RemoteDesktopScreen(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.DEVICE_POWER -> DevicePowerSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.COMMAND_PALETTE -> CommandPaletteDialog(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.TASKS_ACTIVITY -> TasksActivitySheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.ROUTINES -> RoutinesSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.QUICK_START -> QuickStartSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.closeOverlay() }
-                                )
-                                OverlayType.PERMISSION_ONBOARDING -> PermissionOnboardingSheet(
-                                    viewModel = viewModel,
-                                    onClose = { viewModel.completePermissionOnboarding() }
-                                )
-                                OverlayType.NONE -> Unit
+                        visible = activeOverlay != OverlayType.NONE,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        when (activeOverlay) {
+                            OverlayType.CHAT -> LaunchedEffect(Unit) {
+                                viewModel.closeOverlay()
+                            }
+                            OverlayType.MEMORY -> MemorySheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.SKILLS -> SkillsSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.CAPABILITIES -> CapabilitiesSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.HANDS_FREE -> HandsFreeSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.SETTINGS -> SettingsSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.REMOTE_PC -> RemotePcAndTvSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.REMOTE_DESKTOP -> RemoteDesktopScreen(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.DEVICE_POWER -> DevicePowerSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.COMMAND_PALETTE -> CommandPaletteDialog(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.TASKS_ACTIVITY -> TasksActivitySheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.ROUTINES -> RoutinesSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.QUICK_START -> QuickStartSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.PERMISSION_ONBOARDING -> PermissionOnboardingSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.completePermissionOnboarding() }
+                            )
+                            OverlayType.MAP -> MapNavigationSheet(
+                                viewModel = viewModel,
+                                onClose = { viewModel.closeOverlay() }
+                            )
+                            OverlayType.NONE -> Unit
                         }
                     }
 

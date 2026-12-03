@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Checklist
@@ -253,6 +255,7 @@ fun AssistantMainScreen(
                             onToggleVoiceMode()
                         }
                     },
+                    onOpenBike = { viewModel.openOverlay(OverlayType.MAP) },
                     onNewChat = { viewModel.startNewChat() }
                 )
             }
@@ -287,6 +290,7 @@ fun AssistantMainScreen(
                             onPickStarter = { prompt ->
                                 viewModel.sendUserMessage(prompt, openChatIfHome = false)
                             },
+                            onOpenBike = { viewModel.openOverlay(OverlayType.MAP) },
                             modifier = Modifier.weight(1f)
                         )
                     } else {
@@ -390,6 +394,7 @@ private fun AssistantTopBar(
     onOpenSidebar: () -> Unit,
     onOpenModePicker: () -> Unit,
     onVoiceShortcut: () -> Unit,
+    onOpenBike: () -> Unit,
     onNewChat: () -> Unit
 ) {
     val hud = LocalJarvisColors.current
@@ -474,6 +479,19 @@ private fun AssistantTopBar(
                 }
             }
 
+            IconButton(
+                onClick = onOpenBike,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("main_bike_bluetooth_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bluetooth,
+                    contentDescription = "Splendor XTEC 2.0 Bluetooth & Speed",
+                    tint = hud.accent
+                )
+            }
+
             val voiceActiveOrStopping = isVoiceSessionActive || status == HudStatus.LISTENING || status == HudStatus.SPEAKING
             IconButton(
                 onClick = onVoiceShortcut,
@@ -513,6 +531,7 @@ private fun EmptyAssistantState(
     speakingLevel: Float,
     onOrbClick: () -> Unit,
     onPickStarter: (String) -> Unit,
+    onOpenBike: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val hud = LocalJarvisColors.current
@@ -528,33 +547,36 @@ private fun EmptyAssistantState(
         listOf(
             "What's on my agenda today?",
             "What's the weather this week?",
-            "Play lofi on YouTube"
+            "Connect bike bluetooth",
+            "Play music"
         )
     }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 20.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             RgbAssistantOrb(
                 state = orbState,
                 audioLevel = audioLevel,
                 speakingLevel = speakingLevel,
-                sizeDp = 204.dp,
+                sizeDp = 160.dp,
                 interactive = true,
                 onClick = onOrbClick
             )
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = "$greeting. How can I help?",
@@ -563,10 +585,64 @@ private fun EmptyAssistantState(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = if (orbState == OrbState.IDLE) "Ask anything, tap the orb to speak, or attach an image." else status.label,
+                    text = if (orbState == OrbState.IDLE) "Ask anything, tap the orb to speak, or connect your bike below." else status.label,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (orbState == OrbState.IDLE) hud.textSecondary else hud.accent,
                     textAlign = TextAlign.Center
+                )
+            }
+
+            // Clean Hero Splendor XTEC 2.0 Bluetooth Quick Card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(hud.surfacePanel)
+                    .border(1.dp, hud.borderSubtle, RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenBike)
+                    .testTag("hero_splendor_quick_card")
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(hud.accent.copy(alpha = 0.15f))
+                        .border(1.dp, hud.accent.copy(alpha = 0.4f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bluetooth,
+                        contentDescription = "Splendor XTEC 2.0 Bluetooth",
+                        tint = hud.accent,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Hero Splendor XTEC 2.0",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = hud.textPrimary
+                    )
+                    Text(
+                        text = "88:54:6B:40:CF:F6 • Speedometer & GPS Map",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hud.textSecondary
+                    )
+                }
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = "Open Bike Dashboard",
+                    tint = hud.accent,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
@@ -579,13 +655,13 @@ private fun EmptyAssistantState(
                 prompts.forEachIndexed { idx, prompt ->
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = 40.dp)
                             .clip(RoundedCornerShape(50))
                             .background(hud.surfacePanel)
                             .border(1.dp, hud.borderSubtle, RoundedCornerShape(50))
                             .testTag("starter_chip_$idx")
                             .clickable { onPickStarter(prompt) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -1046,6 +1122,13 @@ private fun AssistantSidebarDrawer(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
 
+                SidebarNavRow(
+                    icon = Icons.Rounded.Bluetooth,
+                    label = "Splendor XTEC 2.0 (Bluetooth)",
+                    badge = "88:54:6B:40:CF:F6",
+                    tag = "nav_splendor_bike",
+                    onClick = { onOpenOverlay(OverlayType.MAP) }
+                )
                 SidebarNavRow(
                     icon = Icons.Rounded.Memory,
                     label = "Memory",

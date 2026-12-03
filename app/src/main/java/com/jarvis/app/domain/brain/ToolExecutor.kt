@@ -1067,9 +1067,9 @@ class ToolExecutor(
                     "open_skills" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.SKILLS)); ok("control_interface", "Opened Skills.") }
                     "open_capabilities" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.CAPABILITIES)); ok("control_interface", "Opened Capabilities.") }
                     "open_settings" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.SETTINGS)); ok("control_interface", "Opened Settings.") }
-                    "open_customize" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.CUSTOMIZE)); ok("control_interface", "Opened Customize.") }
                     "open_power" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.DEVICE_POWER)); ok("control_interface", "Opened Device & Power.") }
                     "open_remote" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.REMOTE_PC)); ok("control_interface", "Opened Remote PC & TV.") }
+                    "open_map" -> { onSideEffect(ToolSideEffects(openOverlay = OverlayType.MAP)); ok("control_interface", "Opened Tactical Map & Navigation.") }
                     "clear_chat" -> { onSideEffect(ToolSideEffects(clearChat = true)); ok("control_interface", "Cleared conversation.") }
                     else -> ok("control_interface", "Handled UI action $action.")
                 }

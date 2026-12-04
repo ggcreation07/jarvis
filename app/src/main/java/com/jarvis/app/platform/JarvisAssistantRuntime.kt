@@ -1490,6 +1490,7 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         "openai" -> SecureSecretStore.KEY_OPENAI
         "anthropic" -> SecureSecretStore.KEY_ANTHROPIC
         "xai" -> SecureSecretStore.KEY_XAI
+        "elevenlabs" -> SecureSecretStore.KEY_ELEVENLABS
         else -> ""
     }
 
@@ -1860,12 +1861,12 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         private var INSTANCE: JarvisAssistantRuntime? = null
 
         fun getInstance(context: Context): JarvisAssistantRuntime {
-            val appCtx = context.applicationContext ?: context
+            val appCtx = context.applicationContext
             val current = INSTANCE
-            if (current != null && (current.context === appCtx || current.context == appCtx)) return current
+            if (current != null && current.context === appCtx) return current
             return synchronized(this) {
                 val synced = INSTANCE
-                if (synced != null && (synced.context === appCtx || synced.context == appCtx)) {
+                if (synced != null && synced.context === appCtx) {
                     synced
                 } else {
                     synced?.stopAssistant()

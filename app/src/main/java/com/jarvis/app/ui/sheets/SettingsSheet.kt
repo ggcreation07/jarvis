@@ -412,7 +412,7 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("API Keys Encrypted Keystore Groq OpenRouter NVIDIA Mistral OpenAI Anthropic Claude xAI Grok Tavily")) {
+                if (matches("API Keys Encrypted Keystore Groq OpenRouter NVIDIA Mistral OpenAI Anthropic Claude xAI Grok Tavily ElevenLabs")) {
                     item {
                         SectionCard("Optional BYO API Keys (Keystore Encrypted)") {
                             val entries = listOf(
@@ -424,6 +424,7 @@ fun SettingsSheet(
                                 Triple(SecureSecretStore.KEY_OPENAI, "openai", "OpenAI API Key"),
                                 Triple(SecureSecretStore.KEY_ANTHROPIC, "anthropic", "Anthropic Claude API Key"),
                                 Triple(SecureSecretStore.KEY_XAI, "xai", "xAI Grok API Key"),
+                                Triple(SecureSecretStore.KEY_ELEVENLABS, "elevenlabs", "ElevenLabs Voice API Key"),
                                 Triple(SecureSecretStore.KEY_TAVILY, "tavily", "Tavily Search API Key")
                             )
                             entries.forEach { (secretKey, providerId, label) ->

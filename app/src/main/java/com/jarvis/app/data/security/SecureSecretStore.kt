@@ -40,6 +40,7 @@ class SecureSecretStore(context: Context) : SecretStorage {
         const val KEY_OPENAI = "openai_api_key"
         const val KEY_ANTHROPIC = "anthropic_api_key"
         const val KEY_XAI = "xai_api_key"
+        const val KEY_ELEVENLABS = "elevenlabs_api_key"
         const val KEY_TAVILY = "tavily_api_key"
         const val KEY_PC_SECRET = "pc_shared_secret"
         const val KEY_TRUSTED_PC_HOSTS = "trusted_pc_hosts_json"

@@ -3,6 +3,7 @@ package com.jarvis.app.ui.sheets
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -11,15 +12,9 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,19 +31,18 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Directions
-import androidx.compose.material.icons.rounded.Explore
-import androidx.compose.material.icons.rounded.Navigation
-import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,81 +54,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jarvis.app.R
 import com.jarvis.app.platform.SplendorBleConnector
 import com.jarvis.app.ui.JarvisViewModel
 import com.jarvis.app.ui.components.hudTextFieldColors
 import com.jarvis.app.ui.theme.LocalJarvisColors
-
-data class NavDestination(
-    val title: String,
-    val subtitle: String,
-    val lat: Double,
-    val lon: Double,
-    val distanceKm: Double,
-    val etaMinutes: Int,
-    val steps: List<String>
-)
-
-val POPULAR_DESTINATIONS = listOf(
-    NavDestination(
-        "Stark Tower / HQ",
-        "10880 Wilshire Blvd, Tech District",
-        37.7749, -122.4194,
-        2.4, 8,
-        listOf(
-            "Head north on Broadway toward Tech Boulevard for 300m",
-            "Turn right onto Innovation Avenue and continue for 1.2 km",
-            "Turn left onto Stark Way; destination is on the right"
-        )
-    ),
-    NavDestination(
-        "San Francisco International Airport (SFO)",
-        "International Terminal, Gate B22",
-        37.6213, -122.3790,
-        18.5, 22,
-        listOf(
-            "Merge onto US-101 South via the ramp to San Jose for 14 km",
-            "Take exit 423 for SFO Airport Access Road",
-            "Follow signs for Departures / Terminal 1 & 2"
-        )
-    ),
-    NavDestination(
-        "General Hospital & Medical Center",
-        "2201 Potrero Ave, Emergency Unit",
-        37.7562, -122.4056,
-        4.1, 12,
-        listOf(
-            "Head south on Mission St for 2.5 km",
-            "Turn right onto 22nd St",
-            "Hospital emergency entrance is on your left"
-        )
-    ),
-    NavDestination(
-        "Downtown Coffee & Lounge",
-        "450 Market Street, Suite 100",
-        37.7900, -122.4000,
-        1.2, 5,
-        listOf(
-            "Walk east on Market St for 800m",
-            "Destination is located inside the glass atrium building"
-        )
-    )
-)
+import kotlin.math.cos
+import kotlin.math.sin
 
 @Composable
 fun MapNavigationSheet(
@@ -148,25 +93,33 @@ fun MapNavigationSheet(
     val bleState by SplendorBleConnector.connectionState.collectAsStateWithLifecycle()
     var bikeMacInput by remember(brainConfig.bikeBluetoothAddress) { mutableStateOf(brainConfig.bikeBluetoothAddress) }
 
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedDestination by remember { mutableStateOf(POPULAR_DESTINATIONS[0]) }
-    var isNavigating by remember { mutableStateOf(false) }
-    var currentStepIndex by remember { mutableStateOf(0) }
-    var hasLocationPermission by remember { mutableStateOf(false) }
-    var currentLocationLat by remember { mutableStateOf(37.7739) }
-    var currentLocationLon by remember { mutableStateOf(-122.4312) }
-    var speedMps by remember { mutableStateOf(0.0f) }
-    var compassBearing by remember { mutableStateOf(0f) }
-    var simulatedSpeedOverride by remember { mutableStateOf<Float?>(null) }
+    var destinationInput by remember { mutableStateOf("") }
 
-    val effectiveSpeedMps = simulatedSpeedOverride ?: speedMps
-    val speedKmh = effectiveSpeedMps * 3.6f
+    var hasLocationPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var currentLocationLat by remember { mutableStateOf<Double?>(null) }
+    var currentLocationLon by remember { mutableStateOf<Double?>(null) }
+    var speedMps by remember { mutableStateOf(0.0f) }
+    var compassBearing by remember { mutableStateOf<Float?>(null) }
+    var hasWarnedOverspeed by remember { mutableStateOf(false) }
+
+    val speedKmh = speedMps * 3.6f
     val isOverspeed = speedKmh > 45f
 
-    // Trigger alert if overspeed occurs
+    // Trigger real voice & visual alert when actual GPS speed exceeds 45 km/h
     LaunchedEffect(isOverspeed) {
-        if (isOverspeed) {
-            viewModel.showBanner("⚠️ OVERSPEED ALERT: %.1f km/h! Speed limit is 45. Bike dheere chalao!".format(speedKmh))
+        if (isOverspeed && !hasWarnedOverspeed) {
+            hasWarnedOverspeed = true
+            viewModel.voiceController.speak("Bike dheere chalao, speed 45 se zyada hai")
+            viewModel.showBanner("⚠️ OVERSPEED ALERT: %.1f km/h! Bike dheere chalao!".format(speedKmh))
+        } else if (!isOverspeed) {
+            hasWarnedOverspeed = false
         }
     }
 
@@ -176,20 +129,20 @@ fun MapNavigationSheet(
         hasLocationPermission = granted
     }
 
-    LaunchedEffect(Unit) {
-        permissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+    LaunchedEffect(hasLocationPermission) {
+        if (!hasLocationPermission) {
+            permissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
     }
 
-    // Location manager listener setup
+    // Real GPS telemetry listener
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
                 currentLocationLat = location.latitude
                 currentLocationLon = location.longitude
-                if (simulatedSpeedOverride == null) {
-                    speedMps = location.speed
-                }
+                speedMps = if (location.hasSpeed()) location.speed else 0.0f
                 if (location.hasBearing()) {
                     compassBearing = location.bearing
                 }
@@ -199,8 +152,8 @@ fun MapNavigationSheet(
             runCatching {
                 locationManager?.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    2000L,
-                    2f,
+                    1000L,
+                    1f,
                     listener
                 )
                 val lastKnown = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
@@ -208,6 +161,12 @@ fun MapNavigationSheet(
                 if (lastKnown != null) {
                     currentLocationLat = lastKnown.latitude
                     currentLocationLon = lastKnown.longitude
+                    if (lastKnown.hasSpeed()) {
+                        speedMps = lastKnown.speed
+                    }
+                    if (lastKnown.hasBearing()) {
+                        compassBearing = lastKnown.bearing
+                    }
                 }
             }
         }
@@ -218,8 +177,36 @@ fun MapNavigationSheet(
 
     BackHandler(onBack = onClose)
 
+    fun openGoogleMaps(query: String) {
+        val trimmed = query.trim()
+        val intent = if (trimmed.isNotBlank()) {
+            val encoded = Uri.encode(trimmed)
+            Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$encoded&mode=two-wheeler")).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            context.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps")
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ?: Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            val fallbackUri = if (trimmed.isNotBlank()) {
+                Uri.parse("https://www.google.com/maps/dir/?api=1&destination=${Uri.encode(trimmed)}&travelmode=two-wheeler")
+            } else {
+                Uri.parse("https://maps.google.com")
+            }
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, fallbackUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+
     Surface(
-        color = hud.background.copy(alpha = 0.98f),
+        color = hud.background,
         modifier = Modifier
             .fillMaxSize()
             .testTag("map_navigation_sheet")
@@ -235,25 +222,40 @@ fun MapNavigationSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.Rounded.Explore,
-                    contentDescription = null,
-                    tint = hud.accent,
-                    modifier = Modifier.size(28.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(hud.accent.copy(alpha = 0.15f))
+                        .border(1.dp, hud.accent.copy(alpha = 0.4f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Bluetooth,
+                        contentDescription = null,
+                        tint = hud.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Tactical Map & Speed Safety",
-                        style = MaterialTheme.typography.titleLarge,
+                        "Hero Splendor XTEC 2.0",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         color = hud.textPrimary
                     )
+                    val lat = currentLocationLat
+                    val lon = currentLocationLon
                     Text(
-                        if (hasLocationPermission) "GPS Active · Lat: %.4f, Lon: %.4f".format(currentLocationLat, currentLocationLon)
-                        else "Simulation Mode (Location permission required for live GPS)",
+                        text = when {
+                            lat != null && lon != null -> "Live GPS · %.4f, %.4f".format(lat, lon)
+                            hasLocationPermission -> "Waiting for live GPS signal..."
+                            else -> "Location permission required for GPS speed"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = hud.textSecondary
                     )
@@ -270,6 +272,8 @@ fun MapNavigationSheet(
                 }
             }
 
+            HorizontalDivider(color = hud.borderSubtle, thickness = 1.dp)
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -278,12 +282,12 @@ fun MapNavigationSheet(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // Overspeed Safety Alert Banner if speed > 45 km/h
+                // Overspeed Safety Alert Banner (> 45 km/h actual GPS speed)
                 if (isOverspeed) {
                     item {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEF4444).copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFFEF4444).copy(alpha = 0.18f),
                             border = androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFFEF4444)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -295,17 +299,18 @@ fun MapNavigationSheet(
                                     Icons.Rounded.Warning,
                                     contentDescription = null,
                                     tint = Color(0xFFEF4444),
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(32.dp)
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "OVERSPEED HEALTH ALERT (%.1f km/h)".format(speedKmh),
+                                        "⚠️ OVERSPEED ALERT (%.1f km/h)".format(speedKmh),
                                         style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
                                         color = Color(0xFFEF4444)
                                     )
                                     Text(
-                                        "Speed exceeds 45 km/h limit! Bike dheere chalao, stay safe.",
+                                        "Bike dheere chalao! Speed 45 km/h safe limit se zyada hai.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = hud.textPrimary
                                     )
@@ -315,175 +320,37 @@ fun MapNavigationSheet(
                     }
                 }
 
-                // Interactive Vector Canvas Map & Speedometer
+                // Splendor XTEC 2.0 Bluetooth Connection Card
                 item {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = hud.surfaceCard,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, if (isOverspeed) Color(0xFFEF4444) else hud.accent.copy(alpha = 0.4f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                    ) {
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val width = size.width
-                                val height = size.height
-                                val center = Offset(width / 2f, height / 2f)
-
-                                val gridColor = hud.accent.copy(alpha = 0.15f)
-                                val stepX = width / 6f
-                                val stepY = height / 6f
-                                for (i in 1..5) {
-                                    drawLine(gridColor, Offset(i * stepX, 0f), Offset(i * stepX, height), 1f)
-                                    drawLine(gridColor, Offset(0f, i * stepY), Offset(width, i * stepY), 1f)
-                                }
-
-                                drawCircle(
-                                    color = (if (isOverspeed) Color(0xFFEF4444) else hud.accent).copy(alpha = 0.08f),
-                                    radius = width * 0.4f,
-                                    center = center,
-                                    style = Stroke(width = 1.5f)
-                                )
-
-                                val destOffset = Offset(width * 0.75f, height * 0.3f)
-                                val routePath = Path().apply {
-                                    moveTo(center.x, center.y)
-                                    cubicTo(center.x + 40f, center.y - 40f, destOffset.x - 40f, destOffset.y + 40f, destOffset.x, destOffset.y)
-                                }
-                                drawPath(
-                                    path = routePath,
-                                    color = if (isOverspeed) Color(0xFFEF4444) else hud.accent,
-                                    style = Stroke(width = 4f)
-                                )
-
-                                drawCircle(
-                                    color = if (isOverspeed) Color(0xFFEF4444) else hud.accent,
-                                    radius = 8f,
-                                    center = center
-                                )
-                                drawCircle(
-                                    color = (if (isOverspeed) Color(0xFFEF4444) else hud.accent).copy(alpha = 0.3f),
-                                    radius = 18f,
-                                    center = center,
-                                    style = Stroke(width = 2f)
-                                )
-
-                                drawCircle(
-                                    color = Color(0xFF10B981),
-                                    radius = 10f,
-                                    center = destOffset
-                                )
-                            }
-
-                            // Overlay Target Info
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(12.dp)
-                            ) {
-                                Surface(
-                                    color = hud.background.copy(alpha = 0.85f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, hud.accent.copy(alpha = 0.3f))
-                                ) {
-                                    Column(modifier = Modifier.padding(8.dp)) {
-                                        Text("Target: ${selectedDestination.title}", style = MaterialTheme.typography.labelMedium, color = hud.accent)
-                                        Text("Distance: ~${selectedDestination.distanceKm} km · ETA: ${selectedDestination.etaMinutes} min", style = MaterialTheme.typography.bodySmall, color = hud.textPrimary)
-                                    }
-                                }
-                            }
-
-                            // Speedometer Badge
-                            Surface(
-                                color = (if (isOverspeed) Color(0xFFEF4444) else hud.background).copy(alpha = 0.9f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, if (isOverspeed) Color(0xFFEF4444) else hud.accent),
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(12.dp)
-                            ) {
-                                Text(
-                                    "Speed: %.1f km/h".format(speedKmh),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isOverspeed) Color.White else hud.textPrimary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Speed Simulation / Testing Bar for stationary testing
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = hud.surfaceCard,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, hud.accent.copy(alpha = 0.3f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("Speed Simulation (For Testing 45+ km/h Alert)", style = MaterialTheme.typography.titleSmall, color = hud.accent)
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { simulatedSpeedOverride = 5.0f }, // ~18 km/h (Safe)
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Safe (20 km/h)")
-                                }
-                                OutlinedButton(
-                                    onClick = { simulatedSpeedOverride = 14.0f }, // ~50 km/h (Overspeed!)
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444)),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Overspeed (50 km/h)")
-                                }
-                                if (simulatedSpeedOverride != null) {
-                                    OutlinedButton(
-                                        onClick = { simulatedSpeedOverride = null },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Reset GPS")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Bike Bluetooth Link Card (Splendor XTEC 2.0)
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
                         color = hud.surfaceCard,
                         border = androidx.compose.foundation.BorderStroke(1.dp, hud.accent.copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = hud.accent, modifier = Modifier.size(24.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Bike Bluetooth Link (Splendor XTEC)", style = MaterialTheme.typography.titleSmall, color = hud.textPrimary)
+                                Text(
+                                    "Bike Bluetooth Connection",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = hud.textPrimary
+                                )
                             }
+
                             val statusText = when (bleState) {
                                 is SplendorBleConnector.BleConnectionState.Connected -> "🟢 Connected to Splendor XTEC"
-                                is SplendorBleConnector.BleConnectionState.Connecting -> "🟡 Connecting via BLE..."
-                                is SplendorBleConnector.BleConnectionState.Error -> "🔴 Connection Error"
-                                else -> "⚪ Disconnected (Ready to connect)"
+                                is SplendorBleConnector.BleConnectionState.Connecting -> "🟡 Connecting via Bluetooth..."
+                                is SplendorBleConnector.BleConnectionState.Error -> "🔴 ${(bleState as SplendorBleConnector.BleConnectionState.Error).message}"
+                                else -> "⚪ Disconnected"
                             }
                             Text(statusText, style = MaterialTheme.typography.bodyMedium, color = hud.accent)
-                            Text(
-                                "Apni bike ka MAC address enter karke direct BLE connect karein—Hero app ki zaroorat nahi!",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = hud.textSecondary
-                            )
+
                             OutlinedTextField(
                                 value = bikeMacInput,
                                 onValueChange = { bikeMacInput = it },
@@ -492,27 +359,7 @@ fun MapNavigationSheet(
                                 colors = hudTextFieldColors(),
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { bikeMacInput = "88:54:6B:40:CF:F6" },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Set Splendor MAC")
-                                }
-                                Button(
-                                    onClick = {
-                                        viewModel.updateBrain { it.copy(bikeBluetoothAddress = bikeMacInput.trim()) }
-                                        viewModel.showBanner("Saved Bike Bluetooth: ${bikeMacInput.trim()}")
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = hud.surfaceCard),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Save", color = hud.textPrimary)
-                                }
-                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -521,21 +368,22 @@ fun MapNavigationSheet(
                                     Button(
                                         onClick = { SplendorBleConnector.disconnect() },
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1.2f)
                                     ) {
                                         Text("Disconnect Bike", color = Color.White)
                                     }
                                 } else {
                                     Button(
                                         onClick = {
-                                            viewModel.updateBrain { it.copy(bikeBluetoothAddress = bikeMacInput.trim()) }
-                                            SplendorBleConnector.connect(context, bikeMacInput.trim().ifBlank { "88:54:6B:40:CF:F6" })
-                                            viewModel.showBanner("Connecting directly to Splendor XTEC...")
+                                            val mac = bikeMacInput.trim().ifBlank { "88:54:6B:40:CF:F6" }
+                                            viewModel.updateBrain { it.copy(bikeBluetoothAddress = mac) }
+                                            SplendorBleConnector.connect(context, mac)
+                                            viewModel.showBanner("Connecting to Splendor XTEC ($mac)...")
                                         },
                                         colors = ButtonDefaults.buttonColors(containerColor = hud.accent),
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1.2f)
                                     ) {
-                                        Text("Connect Direct BLE", color = hud.background)
+                                        Text("Connect Bike", color = hud.background, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                                 OutlinedButton(
@@ -543,7 +391,7 @@ fun MapNavigationSheet(
                                         val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                         runCatching { context.startActivity(intent) }
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(0.8f)
                                 ) {
                                     Text("BT Settings")
                                 }
@@ -552,173 +400,231 @@ fun MapNavigationSheet(
                     }
                 }
 
-                // Search & Destination Selection
+                // Live Actual GPS Speedometer
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Select Destination or Search", style = MaterialTheme.typography.titleMedium, color = hud.textPrimary)
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search location, landmark, or address...", color = hud.textSecondary) },
-                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = hud.accent) },
-                            singleLine = true,
-                            colors = hudTextFieldColors(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("map_search_input")
-                        )
-                    }
-                }
-
-                // Popular Destinations List
-                item {
-                    Text("Saved & Popular Locations", style = MaterialTheme.typography.labelLarge, color = hud.accent)
-                }
-
-                itemsIndexed(POPULAR_DESTINATIONS.filter {
-                    searchQuery.isBlank() || it.title.contains(searchQuery, true) || it.subtitle.contains(searchQuery, true)
-                }) { _, dest ->
-                    val isSelected = selectedDestination == dest
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isSelected) hud.accent.copy(alpha = 0.15f) else hud.surfaceCard,
+                        shape = RoundedCornerShape(16.dp),
+                        color = hud.surfaceCard,
                         border = androidx.compose.foundation.BorderStroke(
-                            width = if (isSelected) 2.dp else 1.dp,
-                            color = if (isSelected) hud.accent else hud.accent.copy(alpha = 0.2f)
+                            1.dp,
+                            if (isOverspeed) Color(0xFFEF4444) else hud.borderSubtle
                         ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                selectedDestination = dest
-                                isNavigating = false
-                                currentStepIndex = 0
-                            }
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(
-                                Icons.Rounded.Place,
-                                contentDescription = null,
-                                tint = if (isSelected) hud.accent else hud.textSecondary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(dest.title, style = MaterialTheme.typography.bodyLarge, color = hud.textPrimary)
-                                Text(dest.subtitle, style = MaterialTheme.typography.bodySmall, color = hud.textSecondary)
-                                Text("${dest.distanceKm} km away · ~${dest.etaMinutes} mins", style = MaterialTheme.typography.labelSmall, color = hud.accent)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Speed,
+                                        contentDescription = null,
+                                        tint = if (isOverspeed) Color(0xFFEF4444) else hud.accent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = "LIVE GPS SPEED",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isOverspeed) Color(0xFFEF4444) else hud.accent
+                                    )
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (isOverspeed) Color(0xFFEF4444) else hud.accent.copy(alpha = 0.15f),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (isOverspeed) Color(0xFFEF4444) else hud.accent.copy(alpha = 0.4f)
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (isOverspeed) "DHEERE CHALAO" else "SAFE LIMIT: 45 KM/H",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isOverspeed) Color.White else hud.accent,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = "%.0f".format(speedKmh),
+                                    fontSize = 68.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isOverspeed) Color(0xFFEF4444) else hud.textPrimary,
+                                    lineHeight = 68.sp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "km/h",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = hud.textSecondary,
+                                    modifier = Modifier.padding(bottom = 10.dp)
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(120.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val width = size.width
+                                    val height = size.height
+                                    val center = Offset(width / 2f, height - 10f)
+                                    val radius = (width * 0.36f).coerceAtMost(height * 1.45f)
+
+                                    val strokeWidth = 14f
+                                    drawArc(
+                                        color = Color(0xFF2A3142),
+                                        startAngle = 180f,
+                                        sweepAngle = 180f,
+                                        useCenter = false,
+                                        topLeft = Offset(center.x - radius, center.y - radius),
+                                        size = Size(radius * 2, radius * 2),
+                                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                    )
+
+                                    val fraction = (speedKmh / 100f).coerceIn(0f, 1f)
+                                    val sweep = fraction * 180f
+                                    val arcColor = if (speedKmh > 45f) Color(0xFFEF4444) else hud.accent
+                                    if (sweep > 0f) {
+                                        drawArc(
+                                            color = arcColor,
+                                            startAngle = 180f,
+                                            sweepAngle = sweep,
+                                            useCenter = false,
+                                            topLeft = Offset(center.x - radius, center.y - radius),
+                                            size = Size(radius * 2, radius * 2),
+                                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                        )
+                                    }
+
+                                    // 45 km/h marker
+                                    val limitAngleRad = Math.toRadians((180.0 + 0.45 * 180.0)).toFloat()
+                                    drawLine(
+                                        color = Color(0xFFEF4444),
+                                        start = Offset(
+                                            center.x + (radius - 16f) * cos(limitAngleRad),
+                                            center.y + (radius - 16f) * sin(limitAngleRad)
+                                        ),
+                                        end = Offset(
+                                            center.x + (radius + 16f) * cos(limitAngleRad),
+                                            center.y + (radius + 16f) * sin(limitAngleRad)
+                                        ),
+                                        strokeWidth = 3f
+                                    )
+                                }
+
+                                val bearing = compassBearing
+                                if (bearing != null) {
+                                    val bearingLabel = when (((bearing + 22.5f) % 360 / 45).toInt()) {
+                                        0 -> "N"
+                                        1 -> "NE"
+                                        2 -> "E"
+                                        3 -> "SE"
+                                        4 -> "S"
+                                        5 -> "SW"
+                                        6 -> "W"
+                                        else -> "NW"
+                                    }
+                                    Text(
+                                        text = "Heading: ${bearing.toInt()}° $bearingLabel",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = hud.textSecondary,
+                                        modifier = Modifier.align(Alignment.BottomCenter)
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                // Turn-by-Turn Guidance Panel if Navigating
+                // Direct Google Maps Launch (No saved/preset places)
                 item {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = hud.surfaceCard,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, hud.accent.copy(alpha = 0.4f)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, hud.borderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Rounded.Navigation, contentDescription = null, tint = hud.accent)
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.Directions,
+                                    contentDescription = null,
+                                    tint = hud.accent,
+                                    modifier = Modifier.size(22.dp)
+                                )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    if (isNavigating) "Turn-by-Turn Guidance Active" else "Ready to Navigate",
+                                    "Google Maps",
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = hud.textPrimary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (isNavigating) {
-                                    OutlinedButton(
-                                        onClick = { isNavigating = false },
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444))
-                                    ) {
-                                        Text("Stop")
-                                    }
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            isNavigating = true
-                                            currentStepIndex = 0
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = hud.accent),
-                                        modifier = Modifier.testTag("start_navigation_button")
-                                    ) {
-                                        Icon(Icons.Rounded.Directions, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Start Nav", color = hud.background)
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            val steps = selectedDestination.steps
-                            if (isNavigating) {
-                                val currentStepText = steps.getOrElse(currentStepIndex) { "Arrived at ${selectedDestination.title}!" }
-                                Surface(
-                                    color = hud.accent.copy(alpha = 0.1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(14.dp)) {
-                                        Text("Step ${currentStepIndex + 1} of ${steps.size}", style = MaterialTheme.typography.labelSmall, color = hud.accent)
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(currentStepText, style = MaterialTheme.typography.bodyLarge, color = hud.textPrimary)
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(12.dp))
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { if (currentStepIndex > 0) currentStepIndex-- },
-                                        enabled = currentStepIndex > 0
-                                    ) {
-                                        Text("Previous Step")
-                                    }
-                                    Button(
-                                        onClick = {
-                                            if (currentStepIndex < steps.size - 1) {
-                                                currentStepIndex++
-                                            } else {
-                                                isNavigating = false
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = hud.accent)
-                                    ) {
-                                        Text(if (currentStepIndex < steps.size - 1) "Next Step" else "Finish Route", color = hud.background)
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    "Tap 'Start Nav' to begin real-time turn-by-turn routing voice & visual guidance to ${selectedDestination.title}.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = hud.textSecondary
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = hud.textPrimary
                                 )
                             }
 
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            OutlinedButton(
-                                onClick = {
-                                    val uri = Uri.parse("google.navigation:q=${selectedDestination.lat},${selectedDestination.lon}&mode=d")
-                                    val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    runCatching { context.startActivity(intent) }
+                            OutlinedTextField(
+                                value = destinationInput,
+                                onValueChange = { destinationInput = it },
+                                placeholder = {
+                                    Text("Search in Google Maps (optional)...", color = hud.textSecondary)
                                 },
-                                modifier = Modifier.fillMaxWidth()
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Search, contentDescription = null, tint = hud.accent)
+                                },
+                                trailingIcon = {
+                                    if (destinationInput.isNotBlank()) {
+                                        IconButton(onClick = { destinationInput = "" }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = hud.textSecondary)
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                colors = hudTextFieldColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("map_search_input")
+                            )
+
+                            Button(
+                                onClick = { openGoogleMaps(destinationInput) },
+                                colors = ButtonDefaults.buttonColors(containerColor = hud.accent),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("start_navigation_button")
                             ) {
-                                Text("Open in Google Maps / External Nav App", color = hud.textPrimary)
+                                Icon(
+                                    Icons.Rounded.Directions,
+                                    contentDescription = null,
+                                    tint = hud.background,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (destinationInput.isBlank()) "Open Google Maps" else "Navigate in Google Maps",
+                                    color = hud.background,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }

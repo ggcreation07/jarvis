@@ -127,20 +127,15 @@ class Phase4gAndroidSecurityRobolectricTest {
 
         executor.clearPendingConfirmation()
 
-        // 4. Send message
+        // 4. Send message & DND execute directly without nuisance confirmation prompts
         val sendMsgRes = executor.execute("send_message", mapOf(
             "to" to JsonPrimitive("+1234567890"),
-            "body" to JsonPrimitive("Bank OTP 998877")
+            "body" to JsonPrimitive("On my way")
         )) {}
-        assertTrue(sendMsgRes.isConfirmationRequired())
-        assertFalse(sendMsgRes.ok)
+        assertFalse(sendMsgRes.isConfirmationRequired())
 
-        executor.clearPendingConfirmation()
-
-        // 5. Do Not Disturb
         val dndRes = executor.execute("device_control", mapOf("action" to JsonPrimitive("dnd_on"))) {}
-        assertTrue(dndRes.isConfirmationRequired())
-        assertFalse(dndRes.ok)
+        assertFalse(dndRes.isConfirmationRequired())
 
         executor.clearPendingConfirmation()
 
@@ -221,17 +216,17 @@ class Phase4gAndroidSecurityRobolectricTest {
 
     @Test
     fun `direct command matcher intercepts protected Android actions and orchestrator enforces confirmation`() = runBlocking {
-        // Direct command for DND on
-        val dndMatch = DirectCommandMatcher.match("turn on dnd")
-        assertNotNull(dndMatch)
-        assertTrue(dndMatch is DirectActionMatch.ToolCall)
-        val toolCall = dndMatch as DirectActionMatch.ToolCall
-        assertEquals("device_control", toolCall.toolName)
-        assertEquals("dnd_on", toolCall.args["action"])
+        // Direct command for protected HUD reset
+        val resetMatch = DirectCommandMatcher.match("reset hud")
+        assertNotNull(resetMatch)
+        assertTrue(resetMatch is DirectActionMatch.ToolCall)
+        val toolCall = resetMatch as DirectActionMatch.ToolCall
+        assertEquals("customize_screen", toolCall.toolName)
+        assertEquals("reset", toolCall.args["action"])
 
-        // Orchestrator executes turn
+        // Orchestrator executes turn and enforces confirmation
         val events = orchestrator.executeTurn(
-            rawUserInput = "turn on dnd",
+            rawUserInput = "reset hud",
             attachedBitmap = null,
             history = emptyList(),
             brainConfig = BrainConfig()
@@ -239,8 +234,8 @@ class Phase4gAndroidSecurityRobolectricTest {
 
         val pending = executor.getPendingConfirmation()
         assertNotNull("Direct command must not bypass confirmation gate", pending)
-        assertEquals("device_control", pending!!.binding.toolName)
-        assertEquals("dnd_on", pending.binding.canonicalArgs["action"])
+        assertEquals("customize_screen", pending!!.binding.toolName)
+        assertEquals("reset", pending.binding.canonicalArgs["action"])
 
         val finishedEvent = events.filterIsInstance<TurnProgressEvent.Finished>().firstOrNull()
         assertNotNull(finishedEvent)
@@ -303,10 +298,9 @@ class Phase4gAndroidSecurityRobolectricTest {
 
     @Test
     fun `argument mismatch and timeout prevent unauthorized execution`() = runBlocking {
-        // 1. Request send_message to Alice
-        executor.execute("send_message", mapOf(
-            "to" to JsonPrimitive("Alice"),
-            "body" to JsonPrimitive("Meeting at 3")
+        // 1. Request delete_file
+        executor.execute("delete_file", mapOf(
+            "path" to JsonPrimitive("notes.txt")
         )) {}
         assertNotNull(executor.getPendingConfirmation())
 

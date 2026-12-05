@@ -128,6 +128,11 @@ open class FirebaseAiService {
                 mapOf("destination" to Schema.string("Destination address or place name"))
             ),
             entry(
+                "get_current_location",
+                "Get the user's real-time current GPS/device location, street/village/city address, coordinates, and map link automatically without asking the user to send their location.",
+                emptyMap()
+            ),
+            entry(
                 "read_webpage",
                 "Fetch and extract readable text from a public https:// URL.",
                 mapOf("url" to Schema.string("Full https:// webpage URL"))
@@ -258,13 +263,18 @@ open class FirebaseAiService {
             ),
             entry(
                 "send_message",
-                "Compose and send an SMS or WhatsApp message to a recipient.",
+                "Compose and send an SMS or WhatsApp message to a recipient or saved contact.",
                 mapOf(
-                    "to" to Schema.string("Recipient phone number or name"),
+                    "to" to Schema.string("Recipient phone number or saved contact name"),
                     "body" to Schema.string("Message text to send"),
                     "app" to Schema.enumeration(listOf("sms", "whatsapp"), "Target messaging app")
                 ),
                 optionalParameters = listOf("app")
+            ),
+            entry(
+                "make_call",
+                "Place a phone call to a phone number or saved contact name from the user's phone contacts.",
+                mapOf("target" to Schema.string("Phone number or saved contact name to call"))
             ),
             entry(
                 "customize_screen",
@@ -553,6 +563,7 @@ open class FirebaseAiService {
         "get_news" -> "Reading headlines"
         "find_places" -> "Finding nearby places"
         "get_directions" -> "Calculating route"
+        "get_current_location" -> "Checking your location"
         "read_webpage" -> "Reading webpage"
         "make_qr_code" -> "Creating QR code"
         "generate_image" -> "Generating image"
@@ -572,7 +583,8 @@ open class FirebaseAiService {
         "list_directory", "read_file" -> "Accessing files"
         "delete_file" -> "Deleting file"
         "uninstall_app", "uninstall_application" -> "Uninstalling app"
-        "send_message", "compose_message" -> "Preparing message"
+        "send_message", "compose_message" -> "Sending message"
+        "make_call", "call_phone", "dial_number" -> "Placing call"
         "customize_screen" -> "Updating HUD look"
         "control_interface" -> "Opening panel"
         "accessibility_navigate" -> "Navigating device"

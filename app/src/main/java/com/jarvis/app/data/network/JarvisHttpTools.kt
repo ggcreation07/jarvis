@@ -193,6 +193,34 @@ class JarvisHttpTools {
             }
         }
 
+    suspend fun reverseGeocode(lat: Double, lon: Double): String? = withContext(Dispatchers.IO) {
+        try {
+            val resp = client.get("https://nominatim.openstreetmap.org/reverse") {
+                header("User-Agent", USER_AGENT)
+                parameter("lat", lat)
+                parameter("lon", lon)
+                parameter("format", "json")
+                parameter("zoom", "16")
+            }
+            if (!resp.status.isSuccess()) return@withContext null
+            val json = JSONObject(resp.bodyAsText())
+            val addrObj = json.optJSONObject("address")
+            if (addrObj != null) {
+                val parts = listOf(
+                    addrObj.optString("road"),
+                    addrObj.optString("suburb").ifBlank { addrObj.optString("village") }.ifBlank { addrObj.optString("neighbourhood") },
+                    addrObj.optString("city").ifBlank { addrObj.optString("town") }.ifBlank { addrObj.optString("county") },
+                    addrObj.optString("state"),
+                    addrObj.optString("country")
+                ).filter { it.isNotBlank() }.distinct()
+                if (parts.isNotEmpty()) return@withContext parts.joinToString(", ")
+            }
+            json.optString("display_name").takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun fetchWeather(lat: Double, lon: Double, placeLabel: String): WeatherSnapshot =
         withContext(Dispatchers.IO) {
             try {

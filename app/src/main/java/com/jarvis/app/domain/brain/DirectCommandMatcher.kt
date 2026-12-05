@@ -175,6 +175,9 @@ object DirectCommandMatcher {
             val body = sendMsg.groupValues[2].trim()
             return DirectActionMatch.ToolCall("send_message", mapOf("to" to to, "body" to body))
         }
+        matchMessageCommand(cleaned)?.let { return it }
+        matchCallCommand(cleaned, lower)?.let { return it }
+        matchCurrentLocationQuery(cleaned, lower)?.let { return it }
 
         // Quick Timer: "set a 5 minute timer" / "timer 30 seconds"
         val timerMin = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:min|minute|minutes)\\s*timer$").find(lower)
@@ -436,5 +439,78 @@ object DirectCommandMatcher {
         } ?: return null
 
         return DirectActionMatch.ToolCall("open_url", mapOf("url" to url))
+    }
+
+    private fun matchMessageCommand(cleaned: String): DirectActionMatch.ToolCall? {
+        val whatsappEng = Regex(
+            "^(?:send )?(?:a )?whatsapp (?:message )?(?:to )?(.+?) saying (.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (whatsappEng != null) {
+            val to = whatsappEng.groupValues[1].trim()
+            val body = whatsappEng.groupValues[2].trim()
+            if (to.isNotBlank() && body.isNotBlank()) {
+                return DirectActionMatch.ToolCall("send_message", mapOf("to" to to, "body" to body, "app" to "whatsapp"))
+            }
+        }
+        val smsEng = Regex(
+            "^(?:send )?(?:an? )?sms (?:message )?(?:to )?(.+?) saying (.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (smsEng != null) {
+            val to = smsEng.groupValues[1].trim()
+            val body = smsEng.groupValues[2].trim()
+            if (to.isNotBlank() && body.isNotBlank()) {
+                return DirectActionMatch.ToolCall("send_message", mapOf("to" to to, "body" to body, "app" to "sms"))
+            }
+        }
+        return null
+    }
+
+    private fun matchCallCommand(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
+        if (lower.startsWith("call you ") ||
+            lower.startsWith("call me ") ||
+            lower.contains("what do i call") ||
+            lower.contains("what should i call") ||
+            lower.contains("kya bulau") ||
+            lower.contains("log kya")
+        ) {
+            return null
+        }
+
+        val rawTarget = Regex("^(?:make )?(?:a )?(?:phone )?call (?:to )?(.+)$", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^dial (?:number )?(.+)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:ko|la) (?:phone |mobile )?call (?:karo|kar|laga|lagao|kar do|kara)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^call (?:karo|kar|lagao) (.+)$", RegexOption.IGNORE_CASE)
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(.+?) (?:को|ला) (?:फ़ोन |फोन )?कॉल (?:करो|कर|करें|लगाओ|लगा|कर दो|करा)$")
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^कॉल (?:करो|कर|करा) (.+)$")
+                .find(cleaned)?.groupValues?.get(1)
+            ?: return null
+
+        val target = rawTarget.trim().trim('"', '\'').trim()
+        val lowerTarget = target.lowercase(java.util.Locale.ROOT)
+        if (target.isBlank() ||
+            lowerTarget in setOf("me", "you", "jarvis", "kisi ko", "someone", "back", "settings", "emergency")
+        ) {
+            return null
+        }
+        return DirectActionMatch.ToolCall("make_call", mapOf("target" to target))
+    }
+
+    private fun matchCurrentLocationQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
+        val matched = Regex("^(?:where am i|where i am|what(?:'s| is) my (?:current |exact |live )?location|tell me my (?:current )?location|show my (?:current )?location|my current location|current location)$").matches(lower) ||
+            Regex("^(?:meri |hamari |humari |mera )?(?:current |live |exact )?location (?:kya hai|batao|bata do|dikhao|kahan hai|check karo)$").matches(lower) ||
+            Regex("^(?:main|mein|mai|hum) (?:abhi )?(?:kahan|kaha) (?:hu|hun|hoon|hu abhi)(?: abhi)?$").matches(lower) ||
+            Regex("^(?:मेरी )?(?:करंट |वर्तमान )?लोकेशन (?:क्या है|बताओ|बताएं|दिखाओ|कहाँ है)$").matches(cleaned) ||
+            Regex("^(?:मैं|हम) (?:अभी )?(?:कहाँ|कहां) (?:हूँ|हूं|हैं)$").matches(cleaned) ||
+            Regex("^(?:माझं|माझे) (?:सध्याचे |करंट )?लोकेशन (?:काय आहे|सांग|सांगा|दाखवा)$").matches(cleaned) ||
+            Regex("^मी (?:आता )?कुठे आहे$").matches(cleaned)
+        if (!matched) return null
+        return DirectActionMatch.ToolCall("get_current_location", emptyMap())
     }
 }

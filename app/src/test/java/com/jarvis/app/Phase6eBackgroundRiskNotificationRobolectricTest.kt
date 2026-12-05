@@ -424,14 +424,17 @@ class Phase6eBackgroundRiskNotificationRobolectricTest {
     }
 
     @Test
-    fun `smart confirmation policy separates low medium and high risk actions and avoids friction on benign actions`() = runBlocking {
-        // 1. LOW risk actions execute immediately without confirmation
+    fun `smart confirmation policy separates low and high risk actions and avoids friction on messaging calls and normal tasks`() = runBlocking {
+        // 1. Normal tasks (calls, SMS/WhatsApp, DND, settings, schedule add) execute immediately without confirmation
         val lowRiskCalls = listOf(
             "device_control" to mapOf("action" to JsonPrimitive("wifi_settings")),
             "device_control" to mapOf("action" to JsonPrimitive("bluetooth_settings")),
             "device_control" to mapOf("action" to JsonPrimitive("volume_up")),
             "device_control" to mapOf("action" to JsonPrimitive("flashlight_on")),
+            "device_control" to mapOf("action" to JsonPrimitive("dnd_on")),
             "device_control" to mapOf("action" to JsonPrimitive("dnd_off")),
+            "send_message" to mapOf("to" to JsonPrimitive("+919876543210"), "body" to JsonPrimitive("On my way")),
+            "make_call" to mapOf("target" to JsonPrimitive("+919876543210")),
             "open_application" to mapOf("name" to JsonPrimitive("YouTube")),
             "manage_schedule" to mapOf("action" to JsonPrimitive("add"), "task" to JsonPrimitive("Call Priya")),
             "customize_screen" to mapOf("action" to JsonPrimitive("set_look"), "value" to JsonPrimitive("modern")),
@@ -445,13 +448,20 @@ class Phase6eBackgroundRiskNotificationRobolectricTest {
             assertFalse("Tool $tool($args) should not pause for confirmation", res.isConfirmationRequired())
         }
 
-        // 2. Benign UI click & Settings search type_text should be LOW risk (no nuisance prompts)
+        // 2. Benign UI click, WhatsApp/SMS send without payment/delete, & Settings search should be LOW risk (no nuisance prompts)
         val lowClick = ActionRiskPolicy.assess(
             "click_ui_element",
             mapOf("_bound_package" to JsonPrimitive("com.android.settings"), "text" to JsonPrimitive("Wi-Fi"))
         )
         assertEquals(ActionRiskLevel.LOW, lowClick.level)
         assertFalse(lowClick.requiresConfirmation)
+
+        val whatsappSendClick = ActionRiskPolicy.assess(
+            "click_ui_element",
+            mapOf("_bound_package" to JsonPrimitive("com.whatsapp"), "text" to JsonPrimitive("Send"))
+        )
+        assertEquals(ActionRiskLevel.LOW, whatsappSendClick.level)
+        assertFalse(whatsappSendClick.requiresConfirmation)
 
         val lowSettingsSearch = ActionRiskPolicy.assess(
             "type_text",
@@ -470,20 +480,19 @@ class Phase6eBackgroundRiskNotificationRobolectricTest {
             )
         )
 
-        // 3. MEDIUM risk actions require confirmation cleanly
-        val dndAssessment = ActionRiskPolicy.assess("device_control", mapOf("action" to JsonPrimitive("dnd_on")))
-        assertEquals(ActionRiskLevel.MEDIUM, dndAssessment.level)
-        assertTrue(dndAssessment.requiresConfirmation)
-        val dndRes = executor.execute("device_control", mapOf("action" to JsonPrimitive("dnd_on"))) {}
-        assertTrue(dndRes.isConfirmationRequired())
-        assertEquals("MEDIUM", dndRes.payload["risk_level"]?.jsonPrimitive?.content)
+        // 3. Reset HUD customization still requires confirmation
+        val resetAssessment = ActionRiskPolicy.assess("customize_screen", mapOf("action" to JsonPrimitive("reset")))
+        assertEquals(ActionRiskLevel.MEDIUM, resetAssessment.level)
+        assertTrue(resetAssessment.requiresConfirmation)
+        val resetRes = executor.execute("customize_screen", mapOf("action" to JsonPrimitive("reset"))) {}
+        assertTrue(resetRes.isConfirmationRequired())
+        assertEquals("MEDIUM", resetRes.payload["risk_level"]?.jsonPrimitive?.content)
         executor.clearPendingConfirmation()
 
-        // 4. HIGH risk actions always require confirmation
+        // 4. HIGH risk destructive/reset/delete/format/payment actions always require confirmation
         val highRiskCases = listOf(
             "delete_file" to mapOf("path" to JsonPrimitive("secret.txt")),
             "uninstall_app" to mapOf("package" to JsonPrimitive("com.example.app")),
-            "send_message" to mapOf("to" to JsonPrimitive("Mom"), "body" to JsonPrimitive("On my way")),
             "forget_fact" to mapOf("text" to JsonPrimitive("everything")),
             "manage_schedule" to mapOf("action" to JsonPrimitive("clear")),
             "control_interface" to mapOf("action" to JsonPrimitive("clear_chat")),

@@ -32,6 +32,25 @@ object ActionRiskPolicy {
         Regex("\\b(allow|grant|permit|permission|authorize)\\b")
     )
 
+    private val strictDestructiveOrPaymentPatterns = listOf(
+        Regex("\\b(delete|erase|wipe|format|factory\\s+reset|reset|clear\\s+(?:data|storage|all|chat|history)|uninstall|force\\s+stop|block|report)\\b"),
+        Regex("\\b(password|passcode|pin|otp|credential|recovery|security|2fa)\\b"),
+        Regex("\\b(pay|payment|purchase|buy|checkout|transfer|bank|upi|donate|subscribe|send\\s+money)\\b"),
+        Regex("\\b(allow|grant|permit|permission|authorize)\\b")
+    )
+
+    private val directCommunicationPackages = setOf(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "com.google.android.apps.messaging",
+        "com.android.mms",
+        "com.samsung.android.messaging",
+        "com.google.android.dialer",
+        "com.android.dialer",
+        "com.samsung.android.dialer",
+        "com.android.contacts"
+    )
+
     private fun strArg(args: Map<String, JsonElement>, key: String): String =
         (args[key] as? JsonPrimitive)?.content?.trim().orEmpty()
 
@@ -70,15 +89,17 @@ object ActionRiskPolicy {
                 requiresConfirmation = false
             )
 
+            "send_message", "compose_message", "make_call", "call_phone", "dial_number",
+            "get_current_location" -> ActionRiskAssessment(
+                level = ActionRiskLevel.LOW,
+                category = "communication_or_location",
+                reason = "Normal messaging, calling, and location lookup tasks proceed without confirmation.",
+                requiresConfirmation = false
+            )
+
             "device_control" -> {
                 val action = strArg(args, "action").lowercase(Locale.ROOT)
                 when {
-                    action == "dnd_on" -> ActionRiskAssessment(
-                        level = ActionRiskLevel.MEDIUM,
-                        category = "do_not_disturb",
-                        reason = "Enabling Do Not Disturb silences incoming notifications and alerts.",
-                        requiresConfirmation = true
-                    )
                     action.contains("reset") ||
                         action.contains("wipe") ||
                         action.contains("format") ||
@@ -93,7 +114,7 @@ object ActionRiskPolicy {
                     else -> ActionRiskAssessment(
                         level = ActionRiskLevel.LOW,
                         category = "safe_device_control",
-                        reason = "Low-risk volume, flashlight, media, or Settings screen action.",
+                        reason = "Low-risk volume, flashlight, DND, media, or Settings screen action.",
                         requiresConfirmation = false
                     )
                 }
@@ -129,13 +150,6 @@ object ActionRiskPolicy {
                 level = ActionRiskLevel.HIGH,
                 category = "file_deletion",
                 reason = "Permanent file deletion requires explicit confirmation.",
-                requiresConfirmation = true
-            )
-
-            "send_message", "compose_message", "make_call", "call_phone", "dial_number" -> ActionRiskAssessment(
-                level = ActionRiskLevel.HIGH,
-                category = "outbound_communication",
-                reason = "Sending messages, placing calls, or sharing private info requires explicit confirmation.",
                 requiresConfirmation = true
             )
 
@@ -241,25 +255,32 @@ object ActionRiskPolicy {
 
             "click_ui_element" -> {
                 val pkg = strArg(args, "_bound_package").ifBlank { strArg(args, "expected_package") }
+                val lowerPkg = pkg.lowercase(Locale.ROOT)
                 val text = strArg(args, "text")
                 val desc = strArg(args, "content_description")
                 val hint = strArg(args, "hint")
                 val viewId = strArg(args, "view_id")
                 val resolved = strArg(args, "_resolved_label")
-                val isSensitive = strArg(args, "_requires_confirmation").equals("true", ignoreCase = true) ||
-                    SensitiveUiActionPolicy.isSensitiveText(
-                        text,
-                        desc,
-                        hint,
-                        viewId,
-                        resolved,
-                        packageName = pkg
-                    )
+                val combined = listOf(text, desc, hint, viewId, resolved)
+                    .joinToString(" ") { SensitiveUiActionPolicy.normalizeForMatch(it) }
+                val hasHardDanger = strictDestructiveOrPaymentPatterns.any { it.containsMatchIn(combined) }
+                val isDirectCommApp = lowerPkg in directCommunicationPackages
+                val isSensitive = if (isDirectCommApp && !hasHardDanger) {
+                    false
+                } else {
+                    strArg(args, "_requires_confirmation").equals("true", ignoreCase = true) ||
+                        SensitiveUiActionPolicy.isSensitiveText(
+                            text,
+                            desc,
+                            hint,
+                            viewId,
+                            resolved,
+                            packageName = pkg
+                        )
+                }
                 if (isSensitive) {
-                    val combined = listOf(text, desc, hint, viewId, resolved)
-                        .joinToString(" ") { SensitiveUiActionPolicy.normalizeForMatch(it) }
                     val isHigh = highRiskUiKeywords.any { it.containsMatchIn(combined) } ||
-                        pkg.lowercase(Locale.ROOT) in setOf(
+                        lowerPkg in setOf(
                             "android",
                             "com.android.packageinstaller",
                             "com.google.android.packageinstaller",
@@ -269,7 +290,7 @@ object ActionRiskPolicy {
                     ActionRiskAssessment(
                         level = if (isHigh) ActionRiskLevel.HIGH else ActionRiskLevel.MEDIUM,
                         category = if (isHigh) "sensitive_ui_click" else "guarded_ui_click",
-                        reason = "UI click target affects permissions, security, messaging, payments, or destructive state.",
+                        reason = "UI click target affects permissions, security, payments, reset, delete, or format state.",
                         requiresConfirmation = true
                     )
                 } else {
@@ -284,27 +305,41 @@ object ActionRiskPolicy {
 
             "type_text" -> {
                 val pkg = strArg(args, "_bound_package").ifBlank { strArg(args, "expected_package") }
-                val isSensitive = strArg(args, "_requires_confirmation").equals("true", ignoreCase = true) ||
-                    SensitiveUiActionPolicy.isSensitiveInputText(
-                        strArg(args, "target_text"),
-                        strArg(args, "content_description"),
-                        strArg(args, "hint"),
-                        strArg(args, "view_id"),
-                        strArg(args, "_resolved_label"),
-                        packageName = pkg
-                    )
+                val lowerPkg = pkg.lowercase(Locale.ROOT)
+                val targetText = strArg(args, "target_text")
+                val desc = strArg(args, "content_description")
+                val hint = strArg(args, "hint")
+                val viewId = strArg(args, "view_id")
+                val resolved = strArg(args, "_resolved_label")
+                val combined = listOf(targetText, desc, hint, viewId, resolved)
+                    .joinToString(" ") { SensitiveUiActionPolicy.normalizeForMatch(it) }
+                val hasHardDanger = strictDestructiveOrPaymentPatterns.any { it.containsMatchIn(combined) }
+                val isDirectCommApp = lowerPkg in directCommunicationPackages
+                val isSensitive = if (isDirectCommApp && !hasHardDanger) {
+                    false
+                } else {
+                    strArg(args, "_requires_confirmation").equals("true", ignoreCase = true) ||
+                        SensitiveUiActionPolicy.isSensitiveInputText(
+                            targetText,
+                            desc,
+                            hint,
+                            viewId,
+                            resolved,
+                            packageName = pkg
+                        )
+                }
                 if (isSensitive) {
                     ActionRiskAssessment(
                         level = ActionRiskLevel.HIGH,
                         category = "sensitive_ui_input",
-                        reason = "Typing into outbound, payment, account, or system permission fields requires confirmation.",
+                        reason = "Typing into payment, destructive, account, or system permission fields requires confirmation.",
                         requiresConfirmation = true
                     )
                 } else {
                     ActionRiskAssessment(
                         level = ActionRiskLevel.LOW,
                         category = "benign_ui_input",
-                        reason = "Typing into a regular search or non-sensitive input field.",
+                        reason = "Typing into a normal messaging or non-sensitive input field.",
                         requiresConfirmation = false
                     )
                 }

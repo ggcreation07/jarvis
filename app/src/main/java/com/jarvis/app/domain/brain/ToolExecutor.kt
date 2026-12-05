@@ -710,6 +710,67 @@ class ToolExecutor(
                     if (success) ok("get_directions", msg) else fail("get_directions", msg)
                 }
             }
+            "get_current_location" -> {
+                val coords = telemetry.freshDeviceLocation(3500L)
+                if (coords != null) {
+                    val (lat, lon) = coords
+                    val address = telemetry.reverseGeocodeAddress(lat, lon)
+                        ?: httpTools.reverseGeocode(lat, lon)
+                    val coordText = String.format(Locale.US, "%.5f, %.5f", lat, lon)
+                    val mapsUrl = "https://maps.google.com/?q=$coordText"
+                    val summary = if (!address.isNullOrBlank()) {
+                        "Your current location is $address ($coordText). $mapsUrl"
+                    } else {
+                        "Your current GPS coordinates are $coordText. $mapsUrl"
+                    }
+                    ToolCallExecutionResult(
+                        toolName = "get_current_location",
+                        ok = true,
+                        summary = summary,
+                        payload = buildJsonObject {
+                            put("status", "ok")
+                            put("latitude", lat)
+                            put("longitude", lon)
+                            put("address", address.orEmpty())
+                            put("source", "device_gps")
+                        }
+                    )
+                } else {
+                    val cfg = configStore.getBrainConfigOnce()
+                    if (cfg.pinnedLocation.isNotBlank()) {
+                        val geo = httpTools.geocode(cfg.pinnedLocation)
+                        if (geo != null) {
+                            val coordText = String.format(Locale.US, "%.5f, %.5f", geo.lat, geo.lon)
+                            ok("get_current_location", "GPS location is unavailable right now; your pinned location is ${cfg.pinnedLocation} ($coordText).")
+                        } else {
+                            ok("get_current_location", "GPS location is unavailable right now; your pinned location is ${cfg.pinnedLocation}.")
+                        }
+                    } else if (!telemetry.hasLocationPermission()) {
+                        val ip = httpTools.ipGeoLookup()
+                        if (ip != null) {
+                            ok(
+                                "get_current_location",
+                                "Location permission is not granted yet for exact GPS, so based on your network you appear to be near ${ip.place.ifBlank { "unknown city" }}. Grant Location permission for your exact address."
+                            )
+                        } else {
+                            fail(
+                                "get_current_location",
+                                "Location permission is not granted yet. Please grant Location permission so I can read your exact current location."
+                            )
+                        }
+                    } else {
+                        val ip = httpTools.ipGeoLookup()
+                        if (ip != null) {
+                            ok(
+                                "get_current_location",
+                                "Couldn't get a live GPS fix indoors right now; approximate network location is ${ip.place.ifBlank { "${ip.lat}, ${ip.lon}" }}."
+                            )
+                        } else {
+                            fail("get_current_location", "Couldn't get your current GPS fix right now. Make sure GPS/Location is turned on.")
+                        }
+                    }
+                }
+            }
             "read_webpage" -> {
                 val url = strArg(args, "url")
                 val (success, msg) = httpTools.readWebpage(url)
@@ -878,6 +939,14 @@ class ToolExecutor(
                 val body = strArg(args, "body").ifBlank { strArg(args, "message") }
                 val app = strArg(args, "app").ifBlank { "sms" }
                 val outcome = deviceController.composeMessage(to, body, app)
+                if (outcome.ok) ok(normalizedName, outcome.summary) else fail(normalizedName, outcome.summary)
+            }
+            "make_call", "call_phone", "dial_number" -> {
+                val target = strArg(args, "target")
+                    .ifBlank { strArg(args, "to") }
+                    .ifBlank { strArg(args, "number") }
+                    .ifBlank { strArg(args, "name") }
+                val outcome = deviceController.dialNumberOrTarget(target)
                 if (outcome.ok) ok(normalizedName, outcome.summary) else fail(normalizedName, outcome.summary)
             }
             "navigate_to" -> {
@@ -1415,8 +1484,11 @@ class ToolExecutor(
             val geo = httpTools.geocode(cfg.pinnedLocation)
             if (geo != null) return Triple(geo.lat, geo.lon, cfg.pinnedLocation)
         }
-        val gps = telemetry.lastKnownDeviceLocation()
-        if (gps != null) return Triple(gps.first, gps.second, "Current location")
+        val gps = telemetry.freshDeviceLocation(2500L)
+        if (gps != null) {
+            val addr = telemetry.reverseGeocodeAddress(gps.first, gps.second)
+            return Triple(gps.first, gps.second, addr ?: "Current location")
+        }
         val ip = httpTools.ipGeoLookup() ?: return null
         return Triple(ip.lat, ip.lon, ip.place.ifBlank { "Approximate location" })
     }

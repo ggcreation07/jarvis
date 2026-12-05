@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.KeyEvent
@@ -551,21 +552,127 @@ class DeviceController(private val context: Context) {
         }
     }
 
+    private sealed interface ContactLookupResult {
+        data class Resolved(val displayName: String, val phoneNumber: String) : ContactLookupResult
+        data object PermissionMissing : ContactLookupResult
+        data object NotFound : ContactLookupResult
+    }
+
+    fun hasContactsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun resolveContactTarget(rawTarget: String): ContactLookupResult {
+        val clean = rawTarget.trim()
+        if (clean.isEmpty()) return ContactLookupResult.NotFound
+        val hasLetters = clean.any { it.isLetter() }
+        val digitCount = clean.count { it.isDigit() }
+        if (!hasLetters && digitCount >= 3) {
+            return ContactLookupResult.Resolved(displayName = clean, phoneNumber = clean)
+        }
+        if (!hasContactsPermission()) {
+            return ContactLookupResult.PermissionMissing
+        }
+        return try {
+            var exactMatch: Pair<String, String>? = null
+            var exactPrimary = false
+            var partialMatch: Pair<String, String>? = null
+            var partialPrimary = false
+            val queryTokens = clean.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotBlank() }
+
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY,
+                    ContactsContract.CommonDataKinds.Phone.IS_PRIMARY
+                ),
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val superCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY)
+                val primCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.IS_PRIMARY)
+                while (cursor.moveToNext()) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol)?.trim().orEmpty() else ""
+                    val num = if (numCol >= 0) cursor.getString(numCol)?.trim().orEmpty() else ""
+                    if (num.isBlank()) continue
+                    val isPrimary = (superCol >= 0 && cursor.getInt(superCol) == 1) ||
+                        (primCol >= 0 && cursor.getInt(primCol) == 1)
+                    if (name.equals(clean, ignoreCase = true)) {
+                        if (exactMatch == null || (isPrimary && !exactPrimary)) {
+                            exactMatch = name to num
+                            exactPrimary = isPrimary
+                        }
+                    } else {
+                        val lowerName = name.lowercase(Locale.ROOT)
+                        val isPartial = lowerName.contains(clean.lowercase(Locale.ROOT)) ||
+                            (queryTokens.isNotEmpty() && queryTokens.all { lowerName.contains(it) })
+                        if (isPartial && (partialMatch == null || (isPrimary && !partialPrimary))) {
+                            partialMatch = name to num
+                            partialPrimary = isPrimary
+                        }
+                    }
+                }
+            }
+
+            val best = exactMatch ?: partialMatch
+            if (best != null) {
+                ContactLookupResult.Resolved(displayName = best.first.ifBlank { clean }, phoneNumber = best.second)
+            } else {
+                ContactLookupResult.NotFound
+            }
+        } catch (_: Exception) {
+            ContactLookupResult.NotFound
+        }
+    }
+
     fun dialNumberOrTarget(target: String): ActionOutcome {
         val clean = target.trim()
         if (clean.isEmpty()) return ActionOutcome(false, "Who should I call?")
+        val phoneNumber: String
+        val displayTarget: String
+        when (val lookup = resolveContactTarget(clean)) {
+            is ContactLookupResult.Resolved -> {
+                phoneNumber = lookup.phoneNumber
+                displayTarget = if (lookup.displayName.equals(lookup.phoneNumber, ignoreCase = true)) {
+                    lookup.phoneNumber
+                } else {
+                    "${lookup.displayName} (${lookup.phoneNumber})"
+                }
+            }
+            ContactLookupResult.PermissionMissing -> {
+                return ActionOutcome(
+                    false,
+                    "Contacts permission is needed to find \"$clean\" in your saved contacts. Grant Contacts permission in Settings or tell me the phone number."
+                )
+            }
+            ContactLookupResult.NotFound -> {
+                return ActionOutcome(
+                    false,
+                    "I couldn't find a saved contact named \"$clean\" with a phone number."
+                )
+            }
+        }
+
+        val sanitizedDial = phoneNumber.filter { it.isDigit() || it == '+' || it == '*' || it == '#' || it == ',' || it == ';' }
+            .ifBlank { phoneNumber }
         return try {
             val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+            val encodedDial = Uri.encode(sanitizedDial, "+*#,;")
             val intent = if (hasCallPerm) {
-                Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(clean)}"))
+                Intent(Intent.ACTION_CALL, Uri.parse("tel:$encodedDial"))
             } else {
-                Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(clean)}"))
+                Intent(Intent.ACTION_DIAL, Uri.parse("tel:$encodedDial"))
             }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
             if (hasCallPerm) {
-                ActionOutcome(true, "Calling $clean...")
+                ActionOutcome(true, "Calling $displayTarget...")
             } else {
-                ActionOutcome(true, "Opened phone dialer for $clean.")
+                ActionOutcome(true, "Opened phone dialer for $displayTarget.")
             }
         } catch (e: Exception) {
             ActionOutcome(false, "Couldn't place call: ${e.message}")
@@ -573,29 +680,53 @@ class DeviceController(private val context: Context) {
     }
 
     fun composeMessage(to: String, body: String, app: String = "sms"): ActionOutcome {
+        val cleanTo = to.trim()
+        if (cleanTo.isEmpty()) return ActionOutcome(false, "Who should I send the message to?")
+
+        val resolvedNumber: String
+        val displayTarget: String
+        when (val lookup = resolveContactTarget(cleanTo)) {
+            is ContactLookupResult.Resolved -> {
+                resolvedNumber = lookup.phoneNumber
+                displayTarget = lookup.displayName.ifBlank { lookup.phoneNumber }
+            }
+            ContactLookupResult.PermissionMissing -> {
+                return ActionOutcome(
+                    false,
+                    "Contacts permission is needed to find \"$cleanTo\" in your saved contacts, or tell me their phone number."
+                )
+            }
+            ContactLookupResult.NotFound -> {
+                return ActionOutcome(
+                    false,
+                    "I couldn't find a saved contact named \"$cleanTo\" with a phone number."
+                )
+            }
+        }
+
         return try {
-            if (app.equals("whatsapp", ignoreCase = true) && to.any { it.isDigit() }) {
-                val digits = to.filter { it.isDigit() }
+            if (app.equals("whatsapp", ignoreCase = true) && resolvedNumber.any { it.isDigit() }) {
+                val digits = resolvedNumber.filter { it.isDigit() }
                 val uri = Uri.parse("https://wa.me/$digits?text=${Uri.encode(body)}")
                 context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                ActionOutcome(true, "Opened WhatsApp chat with $to.")
-            } else if (app.equals("sms", ignoreCase = true) && to.any { it.isDigit() } && ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) {
+                ActionOutcome(true, "Opened WhatsApp message to $displayTarget: \"$body\"")
+            } else if (app.equals("sms", ignoreCase = true) && resolvedNumber.any { it.isDigit() } && ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) {
                 val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     context.getSystemService(android.telephony.SmsManager::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     android.telephony.SmsManager.getDefault()
                 }
-                smsManager?.sendTextMessage(to, null, body, null, null)
-                ActionOutcome(true, "Sent SMS to $to: \"$body\"")
+                smsManager?.sendTextMessage(resolvedNumber, null, body, null, null)
+                ActionOutcome(true, "Sent SMS to $displayTarget: \"$body\"")
             } else {
-                val uri = Uri.parse("smsto:${Uri.encode(to)}")
+                val uri = Uri.parse("smsto:${Uri.encode(resolvedNumber)}")
                 val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
                     putExtra("sms_body", body)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                ActionOutcome(true, "Prepared message to $to.")
+                ActionOutcome(true, "Prepared message to $displayTarget.")
             }
         } catch (e: Exception) {
             ActionOutcome(false, "Couldn't send/prepare message: ${e.message}")

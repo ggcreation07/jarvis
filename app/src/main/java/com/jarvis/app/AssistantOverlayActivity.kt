@@ -71,6 +71,8 @@ class AssistantOverlayActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         handleIncomingAssistantIntent(intent, fromSavedState = savedInstanceState != null)
+        // Eagerly resolve the factory-backed ViewModel so configuration-change recreation preserves the active runtime.
+        viewModel.refreshServiceStatus()
 
         setContent {
             val screenConfig by viewModel.screenConfig.collectAsStateWithLifecycle()
@@ -134,7 +136,7 @@ class AssistantOverlayActivity : ComponentActivity() {
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = 92.dp, start = 16.dp, end = 16.dp)
+                            .padding(bottom = 168.dp, start = 16.dp, end = 16.dp)
                     ) { data ->
                         Snackbar(snackbarData = data)
                     }

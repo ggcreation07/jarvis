@@ -415,10 +415,10 @@ val BYO_LLM_PROVIDER_IDS = setOf(
 val PROVIDER_CATALOG = listOf(
     ProviderOption(
         id = "auto",
-        label = "Auto (Firebase AI + BYO Keys)",
+        label = "Auto (Multi-AI + Firebase)",
         defaultModel = "gemini-3.8-flash",
         models = FIREBASE_AI_MODELS,
-        description = "Uses built-in Firebase AI Logic first and seamlessly uses any optional BYO keys you add.",
+        description = "Runs all your saved AI API keys and built-in Firebase AI together with fast concurrent racing and instant failover.",
         requiresKey = false
     ),
     ProviderOption(

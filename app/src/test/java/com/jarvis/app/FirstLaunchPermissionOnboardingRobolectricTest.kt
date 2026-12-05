@@ -77,6 +77,7 @@ class FirstLaunchPermissionOnboardingRobolectricTest {
             assertTrue(requestedPerms.contains(Manifest.permission.POST_NOTIFICATIONS))
             assertTrue(requestedPerms.contains(Manifest.permission.ACCESS_FINE_LOCATION))
             assertTrue(requestedPerms.contains(Manifest.permission.READ_CALENDAR))
+            assertTrue(requestedPerms.contains(Manifest.permission.READ_CONTACTS))
             assertTrue(requestedPerms.contains(Manifest.permission.CAMERA))
         } finally {
             controller.pause().stop().destroy()
@@ -140,6 +141,7 @@ class FirstLaunchPermissionOnboardingRobolectricTest {
         assertTrue(initialMissing.contains(Manifest.permission.POST_NOTIFICATIONS))
         assertTrue(initialMissing.contains(Manifest.permission.ACCESS_FINE_LOCATION))
         assertTrue(initialMissing.contains(Manifest.permission.READ_CALENDAR))
+        assertTrue(initialMissing.contains(Manifest.permission.READ_CONTACTS))
         assertTrue(initialMissing.contains(Manifest.permission.CAMERA))
 
         Shadows.shadowOf(app).grantPermissions(
@@ -157,6 +159,7 @@ class FirstLaunchPermissionOnboardingRobolectricTest {
         assertFalse(afterGrantMissing.contains(Manifest.permission.ACCESS_COARSE_LOCATION))
         assertFalse(afterGrantMissing.contains(Manifest.permission.READ_CALENDAR))
         assertTrue(afterGrantMissing.contains(Manifest.permission.POST_NOTIFICATIONS))
+        assertTrue(afterGrantMissing.contains(Manifest.permission.READ_CONTACTS))
         assertTrue(afterGrantMissing.contains(Manifest.permission.CAMERA))
 
         // Settings fallback assistant detection works when package matches assistant setting
@@ -172,6 +175,7 @@ class FirstLaunchPermissionOnboardingRobolectricTest {
         val missing = missingRuntimePermissionsForOnboarding(app)
         assertFalse(missing.contains(Manifest.permission.POST_NOTIFICATIONS))
         assertTrue(missing.contains(Manifest.permission.RECORD_AUDIO))
+        assertTrue(missing.contains(Manifest.permission.READ_CONTACTS))
         assertTrue(missing.contains(Manifest.permission.CAMERA))
     }
 

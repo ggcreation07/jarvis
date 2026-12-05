@@ -1662,4 +1662,222 @@ class JarvisCoreRobolectricTest {
             return DeviceIdentityManager.b64Url(signer.sign())
         }
     }
+
+    @Test
+    fun `make_call resolves saved contacts and places call without confirmation`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE
+        )
+
+        val mockContactsProvider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: android.net.Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): android.database.Cursor {
+                val cols = arrayOf(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER
+                )
+                val cursor = android.database.MatrixCursor(cols)
+                val queryArg = selectionArgs?.firstOrNull().orEmpty()
+                if (queryArg.contains("Rahul", ignoreCase = true) || selection.isNullOrBlank()) {
+                    cursor.addRow(arrayOf("Rahul Sharma", "+919876543210"))
+                }
+                return cursor
+            }
+            override fun getType(uri: android.net.Uri): String? = null
+            override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+            override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.ContactsContract.AUTHORITY,
+            mockContactsProvider
+        )
+
+        val match = DirectCommandMatcher.match("Rahul ko call karo") as? DirectActionMatch.ToolCall
+        assertNotNull(match)
+        assertEquals("make_call", match?.toolName)
+        assertEquals("Rahul", match?.args?.get("target"))
+
+        assertNull(DirectCommandMatcher.match("what should I call you"))
+        assertNull(DirectCommandMatcher.match("call me boss"))
+
+        val db = Room.inMemoryDatabaseBuilder(app, JarvisDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = JarvisRepository(db.jarvisDao())
+            val executor = com.jarvis.app.domain.brain.ToolExecutor(
+                repository = repo,
+                configStore = com.jarvis.app.data.local.ConfigStore(app),
+                httpTools = com.jarvis.app.data.network.JarvisHttpTools(),
+                telemetry = com.jarvis.app.platform.DeviceTelemetry(app),
+                deviceController = com.jarvis.app.platform.DeviceController(app),
+                firebaseAiService = com.jarvis.app.data.ai.FirebaseAiService(),
+                remotePcClient = RemotePcClient(app),
+                tvControlClient = com.jarvis.app.platform.TvControlClient()
+            )
+            val result = executor.execute(
+                toolName = "make_call",
+                args = mapOf("target" to kotlinx.serialization.json.JsonPrimitive("Rahul")),
+                onSideEffect = {}
+            )
+            assertTrue("Expected call tool to succeed: ${result.summary}", result.ok)
+            assertTrue(result.summary.contains("Rahul Sharma"))
+            assertTrue(result.summary.contains("+919876543210"))
+
+            val launched = Shadows.shadowOf(app).nextStartedActivity
+            assertNotNull(launched)
+            assertEquals(Intent.ACTION_CALL, launched.action)
+            assertEquals("tel:+919876543210", launched.dataString)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `get_current_location resolves GPS fix directly without asking user to send location`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+
+        val lm = app.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+        val gpsFix = android.location.Location(android.location.LocationManager.GPS_PROVIDER).apply {
+            latitude = 20.12345
+            longitude = 73.81234
+            accuracy = 8f
+            time = System.currentTimeMillis()
+        }
+        Shadows.shadowOf(lm).setLastKnownLocation(android.location.LocationManager.GPS_PROVIDER, gpsFix)
+
+        val match = DirectCommandMatcher.match("meri current location kya hai") as? DirectActionMatch.ToolCall
+        assertNotNull(match)
+        assertEquals("get_current_location", match?.toolName)
+
+        val db = Room.inMemoryDatabaseBuilder(app, JarvisDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val executor = com.jarvis.app.domain.brain.ToolExecutor(
+                repository = JarvisRepository(db.jarvisDao()),
+                configStore = com.jarvis.app.data.local.ConfigStore(app),
+                httpTools = com.jarvis.app.data.network.JarvisHttpTools(),
+                telemetry = com.jarvis.app.platform.DeviceTelemetry(app),
+                deviceController = com.jarvis.app.platform.DeviceController(app),
+                firebaseAiService = com.jarvis.app.data.ai.FirebaseAiService(),
+                remotePcClient = RemotePcClient(app),
+                tvControlClient = com.jarvis.app.platform.TvControlClient()
+            )
+            val result = executor.execute(
+                toolName = "get_current_location",
+                args = emptyMap(),
+                onSideEffect = {}
+            )
+            assertTrue(result.ok)
+            assertTrue(result.summary.contains("20.12345"))
+            assertTrue(result.summary.contains("73.81234"))
+            assertTrue(result.summary.contains("maps.google.com"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `confirmation policy skips prompts for normal actions and enforces for reset delete format payments`() {
+        val sendMsg = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "send_message",
+            mapOf(
+                "to" to kotlinx.serialization.json.JsonPrimitive("+919999999999"),
+                "body" to kotlinx.serialization.json.JsonPrimitive("Hello")
+            )
+        )
+        assertFalse(sendMsg.requiresConfirmation)
+
+        val makeCall = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "make_call",
+            mapOf("target" to kotlinx.serialization.json.JsonPrimitive("Mom"))
+        )
+        assertFalse(makeCall.requiresConfirmation)
+
+        val dnd = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "device_control",
+            mapOf("action" to kotlinx.serialization.json.JsonPrimitive("dnd_on"))
+        )
+        assertFalse(dnd.requiresConfirmation)
+
+        val deleteFile = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "delete_file",
+            mapOf("path" to kotlinx.serialization.json.JsonPrimitive("notes.txt"))
+        )
+        assertTrue(deleteFile.requiresConfirmation)
+
+        val resetLooks = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "customize_screen",
+            mapOf("action" to kotlinx.serialization.json.JsonPrimitive("reset"))
+        )
+        assertTrue(resetLooks.requiresConfirmation)
+
+        val uninstall = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "uninstall_app",
+            mapOf("name" to kotlinx.serialization.json.JsonPrimitive("Demo"))
+        )
+        assertTrue(uninstall.requiresConfirmation)
+
+        val whatsappSendClick = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "click_ui_element",
+            mapOf(
+                "text" to kotlinx.serialization.json.JsonPrimitive("Send"),
+                "view_id" to kotlinx.serialization.json.JsonPrimitive("com.whatsapp:id/send"),
+                "_bound_package" to kotlinx.serialization.json.JsonPrimitive("com.whatsapp")
+            )
+        )
+        assertFalse(whatsappSendClick.requiresConfirmation)
+
+        val paymentClick = com.jarvis.app.domain.brain.ActionRiskPolicy.assess(
+            "click_ui_element",
+            mapOf(
+                "text" to kotlinx.serialization.json.JsonPrimitive("Pay Now"),
+                "view_id" to kotlinx.serialization.json.JsonPrimitive("com.whatsapp:id/pay_btn"),
+                "_bound_package" to kotlinx.serialization.json.JsonPrimitive("com.whatsapp")
+            )
+        )
+        assertTrue(paymentClick.requiresConfirmation)
+    }
+
+    @Test
+    fun `voice only bottom rgb wave overlay composes cleanly`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            activity.setContent {
+                com.jarvis.app.ui.theme.JarvisTheme(screenConfig = com.jarvis.app.domain.model.ScreenConfig()) {
+                    com.jarvis.app.ui.screens.VoiceOnlyAssistantScreen(
+                        orbState = OrbState.LISTENING,
+                        audioLevel = 0.6f,
+                        speakingLevel = 0.1f,
+                        launchEvent = com.jarvis.app.platform.AssistantLaunchEvent(
+                            launchId = 1L,
+                            action = Intent.ACTION_ASSIST,
+                            timestampMs = 100L,
+                            entranceCompleted = true
+                        ),
+                        translucentOverlay = true,
+                        onEntranceCompleted = {},
+                        onOrbClick = {},
+                        onHideKeepSession = {},
+                        onStopAssistant = {}
+                    )
+                }
+            }
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
 }

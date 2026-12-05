@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.LocationOn
@@ -120,6 +121,7 @@ internal fun missingRuntimePermissionsForOnboarding(context: Context): List<Stri
         add(Manifest.permission.CAMERA)
         add(Manifest.permission.CALL_PHONE)
         add(Manifest.permission.SEND_SMS)
+        add(Manifest.permission.READ_CONTACTS)
     }
     return candidates.filter { perm ->
         if (perm == Manifest.permission.ACCESS_COARSE_LOCATION &&
@@ -166,6 +168,9 @@ fun PermissionOnboardingSheet(
     }
     val hasSms = remember(refreshTick) {
         isRuntimePermissionGranted(context, Manifest.permission.SEND_SMS)
+    }
+    val hasContacts = remember(refreshTick) {
+        isRuntimePermissionGranted(context, Manifest.permission.READ_CONTACTS)
     }
     val hasDefaultAssistant = remember(refreshTick) {
         isDefaultAssistantHeld(context)
@@ -236,6 +241,12 @@ fun PermissionOnboardingSheet(
         handlePermissionResults(mapOf(Manifest.permission.SEND_SMS to granted))
     }
 
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        handlePermissionResults(mapOf(Manifest.permission.READ_CONTACTS to granted))
+    }
+
     val assistantRoleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -254,7 +265,7 @@ fun PermissionOnboardingSheet(
     }
 
     // Keep unused singlePermissionLauncher suppressed or removed cleanly
-    val totalChecks = 11
+    val totalChecks = 12
     val activeCount = listOf(
         hasMic,
         hasPostNotifications,
@@ -263,6 +274,7 @@ fun PermissionOnboardingSheet(
         hasCamera,
         hasCall,
         hasSms,
+        hasContacts,
         hasDefaultAssistant,
         accessibilityConnected,
         notificationConnected,
@@ -474,13 +486,28 @@ fun PermissionOnboardingSheet(
                     PermissionCard(
                         icon = Icons.Rounded.Message,
                         title = "SMS Messaging",
-                        description = "Allows J.A.R.V.I.S to send SMS text messages directly when you ask.",
+                        description = "Allows Jarvis to send SMS text messages directly when you ask.",
                         deniedImpact = "SMS messages will be prepared in your messaging app for manual sending.",
                         statusText = if (hasSms) "Granted" else "Not granted",
                         isGranted = hasSms,
                         testTagPrefix = "sms_permission",
                         onAction = { smsLauncher.launch(Manifest.permission.SEND_SMS) },
                         actionLabel = "Allow SMS Sending"
+                    )
+                }
+
+                // Contacts
+                item {
+                    PermissionCard(
+                        icon = Icons.Rounded.Contacts,
+                        title = "Contacts",
+                        description = "Lets Jarvis look up saved contact names to place phone calls and send messages.",
+                        deniedImpact = "Calling or messaging by contact name won't find saved numbers without speaking the digits.",
+                        statusText = if (hasContacts) "Granted" else "Not granted",
+                        isGranted = hasContacts,
+                        testTagPrefix = "contacts_permission",
+                        onAction = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
+                        actionLabel = "Allow Contacts"
                     )
                 }
 

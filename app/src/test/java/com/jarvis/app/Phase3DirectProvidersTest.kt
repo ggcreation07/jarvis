@@ -698,4 +698,76 @@ class Phase3DirectProvidersTest {
             result.models.map { it.id }
         )
     }
+
+    @Test
+    fun `auto mode combines multiple AI keys for automatic failover and concurrent hedge racing`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val client = ByoAiClient(endpoints = testEndpoints())
+        val (orchestrator, secretStore, configStore) = createOrchestrator(app, client)
+
+        // Configure two BYO providers (groq + openai) with cached verified models
+        secretStore.setSecret(SecureSecretStore.KEY_GROQ, "gsk-test-multi")
+        secretStore.setSecret(SecureSecretStore.KEY_OPENAI, "sk-openai-multi")
+        configStore.saveProviderModelsCache("groq", listOf(com.jarvis.app.data.ai.DynamicModelInfo(id = "llama-3.3-70b-versatile", providerId = "groq", supportsTools = true)), 10_000L)
+        configStore.saveProviderModelsCache("openai", listOf(com.jarvis.app.data.ai.DynamicModelInfo(id = "gpt-4o", providerId = "openai", supportsTools = true)), 10_000L)
+
+        // 1. Failover: Groq returns 500 -> OpenAI responds 200 SSE -> Auto mode finishes without error
+        mockResponses["/groq/chat"] = MockHttpReply(500, """{"error":{"message":"Upstream overload"}}""")
+        val openaiSse = listOf(
+            """data: {"choices":[{"delta":{"content":"Multi-AI failover reply"}}]}""",
+            "",
+            "data: [DONE]"
+        ).joinToString("\n") + "\n"
+        mockResponses["/openai/v1/chat/completions"] = MockHttpReply(200, openaiSse, "text/event-stream")
+
+        val failoverEvents = orchestrator.executeTurn(
+            rawUserInput = "Explain quantum tunneling briefly.",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = BrainConfig(activeProvider = "auto")
+        ).toList()
+        val failoverFinished = failoverEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse("Expected failover to succeed: ${failoverFinished.replyText}", failoverFinished.isError)
+        assertTrue(failoverFinished.replyText.contains("Multi-AI failover reply"))
+        assertTrue(requestedPaths.contains("/groq/chat"))
+        assertTrue(requestedPaths.contains("/openai/v1/chat/completions"))
+
+        // 2. Concurrent Hedge Racing: OpenAI is also launched after hedge delay when Groq stalls
+        requestedPaths.clear()
+        val groqLock = Object()
+        val groqSlowServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        groqSlowServer.createContext("/groq/chat") { exchange ->
+            synchronized(groqLock) {
+                groqLock.wait(650L)
+            }
+            val bytes = """{"error":{"message":"Timeout"}}""".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(504, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        val slowPort = groqSlowServer.address.port
+        groqSlowServer.start()
+        try {
+            val hedgeEndpoints = object : ProviderEndpoints by testEndpoints() {
+                override fun groqChatUrl() = "http://127.0.0.1:$slowPort/groq/chat"
+            }
+            val (hedgeOrchestrator, _, _) = createOrchestrator(app, ByoAiClient(endpoints = hedgeEndpoints))
+            hedgeOrchestrator.multiAiHedgeDelayMs = 60L
+
+            val startMs = System.currentTimeMillis()
+            val hedgeEvents = hedgeOrchestrator.executeTurn(
+                rawUserInput = "Summarize relativistic momentum.",
+                attachedBitmap = null,
+                history = emptyList(),
+                brainConfig = BrainConfig(activeProvider = "auto")
+            ).toList()
+            val elapsedMs = System.currentTimeMillis() - startMs
+            val hedgeFinished = hedgeEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+            assertFalse(hedgeFinished.isError)
+            assertTrue(hedgeFinished.replyText.contains("Multi-AI failover reply"))
+            assertTrue("Expected hedge win well before slow provider stalls ($elapsedMs ms)", elapsedMs < 500L)
+        } finally {
+            synchronized(groqLock) { groqLock.notifyAll() }
+            groqSlowServer.stop(0)
+        }
+    }
 }

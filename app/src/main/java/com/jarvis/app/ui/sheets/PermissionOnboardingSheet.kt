@@ -39,9 +39,11 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Message
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -116,6 +118,8 @@ internal fun missingRuntimePermissionsForOnboarding(context: Context): List<Stri
         add(Manifest.permission.ACCESS_COARSE_LOCATION)
         add(Manifest.permission.READ_CALENDAR)
         add(Manifest.permission.CAMERA)
+        add(Manifest.permission.CALL_PHONE)
+        add(Manifest.permission.SEND_SMS)
     }
     return candidates.filter { perm ->
         if (perm == Manifest.permission.ACCESS_COARSE_LOCATION &&
@@ -156,6 +160,12 @@ fun PermissionOnboardingSheet(
     }
     val hasCamera = remember(refreshTick) {
         isRuntimePermissionGranted(context, Manifest.permission.CAMERA)
+    }
+    val hasCall = remember(refreshTick) {
+        isRuntimePermissionGranted(context, Manifest.permission.CALL_PHONE)
+    }
+    val hasSms = remember(refreshTick) {
+        isRuntimePermissionGranted(context, Manifest.permission.SEND_SMS)
     }
     val hasDefaultAssistant = remember(refreshTick) {
         isDefaultAssistantHeld(context)
@@ -214,6 +224,18 @@ fun PermissionOnboardingSheet(
         handlePermissionResults(mapOf(Manifest.permission.CAMERA to granted))
     }
 
+    val callLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        handlePermissionResults(mapOf(Manifest.permission.CALL_PHONE to granted))
+    }
+
+    val smsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        handlePermissionResults(mapOf(Manifest.permission.SEND_SMS to granted))
+    }
+
     val assistantRoleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -232,13 +254,15 @@ fun PermissionOnboardingSheet(
     }
 
     // Keep unused singlePermissionLauncher suppressed or removed cleanly
-    val totalChecks = 9
+    val totalChecks = 11
     val activeCount = listOf(
         hasMic,
         hasPostNotifications,
         hasLocation,
         hasCalendar,
         hasCamera,
+        hasCall,
+        hasSms,
         hasDefaultAssistant,
         accessibilityConnected,
         notificationConnected,
@@ -430,6 +454,36 @@ fun PermissionOnboardingSheet(
                     )
                 }
 
+                // Phone Call
+                item {
+                    PermissionCard(
+                        icon = Icons.Rounded.Phone,
+                        title = "Phone Calling",
+                        description = "Allows J.A.R.V.I.S to place phone calls directly when you ask.",
+                        deniedImpact = "Calls will open in dialer mode requiring manual tapping.",
+                        statusText = if (hasCall) "Granted" else "Not granted",
+                        isGranted = hasCall,
+                        testTagPrefix = "call_permission",
+                        onAction = { callLauncher.launch(Manifest.permission.CALL_PHONE) },
+                        actionLabel = "Allow Phone Calls"
+                    )
+                }
+
+                // SMS Messaging
+                item {
+                    PermissionCard(
+                        icon = Icons.Rounded.Message,
+                        title = "SMS Messaging",
+                        description = "Allows J.A.R.V.I.S to send SMS text messages directly when you ask.",
+                        deniedImpact = "SMS messages will be prepared in your messaging app for manual sending.",
+                        statusText = if (hasSms) "Granted" else "Not granted",
+                        isGranted = hasSms,
+                        testTagPrefix = "sms_permission",
+                        onAction = { smsLauncher.launch(Manifest.permission.SEND_SMS) },
+                        actionLabel = "Allow SMS Sending"
+                    )
+                }
+
                 // 6. Default Assistant Role (System Role popup on Android 10+)
                 item {
                     PermissionCard(
@@ -449,12 +503,15 @@ fun PermissionOnboardingSheet(
                                 if (roleManager != null &&
                                     runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)
                                 ) {
-                                    launchedRolePopup = runCatching {
-                                        assistantRoleLauncher.launch(
-                                            roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT)
-                                        )
-                                        true
-                                    }.getOrDefault(false)
+                                    val intent = runCatching {
+                                        roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT)
+                                    }.getOrNull()
+                                    if (intent != null) {
+                                        launchedRolePopup = runCatching {
+                                            assistantRoleLauncher.launch(intent)
+                                            true
+                                        }.getOrDefault(false)
+                                    }
                                 }
                             }
                             if (!launchedRolePopup) {

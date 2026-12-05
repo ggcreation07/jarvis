@@ -197,6 +197,9 @@ object DirectCommandMatcher {
         // Skip multi-clause prompts so UiTaskPlanner handles sequential UI steps cleanly
         if (looksMultiClause(cleaned)) return null
 
+        // Developer / Love Hacker social media follow/open links
+        matchDeveloperSocialLink(lower)?.let { return it }
+
         // Quick Open App: English, Hinglish, Hindi, Marathi
         matchOpenApp(cleaned)?.let { appTarget ->
             return DirectActionMatch.ToolCall("open_application", mapOf("name" to appTarget))
@@ -394,5 +397,44 @@ object DirectCommandMatcher {
             return null
         }
         return normalized
+    }
+
+    private fun matchDeveloperSocialLink(lower: String): DirectActionMatch.ToolCall? {
+        val mentionsOwner = lower.contains("love hacker") ||
+            lower.contains("_love__hacker__143_") ||
+            lower.contains("ghansham") ||
+            lower.contains("developer") ||
+            lower.contains("creator") ||
+            lower.contains("owner") ||
+            Regex("\\b(mera|mere|tumhare|apne)\\b").containsMatchIn(lower)
+        val asksSocialAction = lower.contains("follow") ||
+            lower.contains("subscribe") ||
+            lower.contains("profile") ||
+            lower.contains("account") ||
+            lower.contains("id") ||
+            lower.contains("link") ||
+            lower.contains("open") ||
+            lower.contains("kholo") ||
+            lower.contains("khol") ||
+            lower.contains("dikhao")
+        if (!mentionsOwner || !asksSocialAction) return null
+
+        val url = when {
+            lower.contains("instagram") || lower.contains("insta") ->
+                "https://www.instagram.com/_love__hacker__143_/"
+            lower.contains("youtube") || lower.contains("yt") ->
+                "https://www.youtube.com/@_love__hacker__143_"
+            lower.contains("github") ->
+                "https://github.com/_love__hacker__143_"
+            lower.contains("twitter") || Regex("\\bx\\b").containsMatchIn(lower) ->
+                "https://x.com/_love__hacker__143_"
+            lower.contains("facebook") || lower.contains("fb") ->
+                "https://www.facebook.com/_love__hacker__143_"
+            lower.contains("_love__hacker__143_") ->
+                "https://www.instagram.com/_love__hacker__143_/"
+            else -> null
+        } ?: return null
+
+        return DirectActionMatch.ToolCall("open_url", mapOf("url" to url))
     }
 }

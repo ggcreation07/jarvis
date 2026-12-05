@@ -135,7 +135,7 @@ fun MapNavigationSheet(
         }
     }
 
-    // Real GPS telemetry listener
+    // Real GPS telemetry listener (1 second interval for real-time speed and tracking)
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
@@ -153,7 +153,13 @@ fun MapNavigationSheet(
                 locationManager?.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     1000L,
-                    1f,
+                    0f,
+                    listener
+                )
+                locationManager?.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    1000L,
+                    0f,
                     listener
                 )
                 val lastKnown = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)

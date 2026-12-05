@@ -1256,6 +1256,12 @@ class VoiceController(private val context: Context) {
             .trim()
     }
 
+    internal fun normalizePronunciationForTts(text: String): String {
+        if (text.isBlank()) return ""
+        return text
+            .replace(Regex("(?i)\\bJ\\s*[.-]?\\s*A\\s*[.-]?\\s*R\\s*[.-]?\\s*V\\s*[.-]?\\s*I\\s*[.-]?\\s*S\\.?"), "Jarvis")
+    }
+
     internal fun splitTextForTtsChunks(
         text: String,
         maxChunkLen: Int = MAX_TTS_CHUNK_CHARS
@@ -1322,7 +1328,7 @@ class VoiceController(private val context: Context) {
             markProcessingFinished("speak_tts_unavailable")
             return false
         }
-        val clean = sanitizeTextForSpeech(text)
+        val clean = normalizePronunciationForTts(sanitizeTextForSpeech(text))
         val chunks = splitTextForTtsChunks(clean)
         if (chunks.isEmpty()) {
             markProcessingFinished("speak_empty_chunks")

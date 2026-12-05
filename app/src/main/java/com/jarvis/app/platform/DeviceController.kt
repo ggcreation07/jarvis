@@ -555,12 +555,20 @@ class DeviceController(private val context: Context) {
         val clean = target.trim()
         if (clean.isEmpty()) return ActionOutcome(false, "Who should I call?")
         return try {
-            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(clean)}"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+            val intent = if (hasCallPerm) {
+                Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(clean)}"))
+            } else {
+                Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(clean)}"))
+            }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            ActionOutcome(true, "Opened phone dialer for $clean.")
+            if (hasCallPerm) {
+                ActionOutcome(true, "Calling $clean...")
+            } else {
+                ActionOutcome(true, "Opened phone dialer for $clean.")
+            }
         } catch (e: Exception) {
-            ActionOutcome(false, "Couldn't open dialer: ${e.message}")
+            ActionOutcome(false, "Couldn't place call: ${e.message}")
         }
     }
 
@@ -571,6 +579,15 @@ class DeviceController(private val context: Context) {
                 val uri = Uri.parse("https://wa.me/$digits?text=${Uri.encode(body)}")
                 context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 ActionOutcome(true, "Opened WhatsApp chat with $to.")
+            } else if (app.equals("sms", ignoreCase = true) && to.any { it.isDigit() } && ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) {
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(android.telephony.SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.telephony.SmsManager.getDefault()
+                }
+                smsManager?.sendTextMessage(to, null, body, null, null)
+                ActionOutcome(true, "Sent SMS to $to: \"$body\"")
             } else {
                 val uri = Uri.parse("smsto:${Uri.encode(to)}")
                 val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
@@ -581,7 +598,7 @@ class DeviceController(private val context: Context) {
                 ActionOutcome(true, "Prepared message to $to.")
             }
         } catch (e: Exception) {
-            ActionOutcome(false, "Couldn't prepare message: ${e.message}")
+            ActionOutcome(false, "Couldn't send/prepare message: ${e.message}")
         }
     }
 

@@ -1025,6 +1025,85 @@ class JarvisCoreRobolectricTest {
         }
     }
 
+    @Test
+    fun `jarvis pronounces name as single word and includes selective developer profile and social links`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val voice = VoiceController(app)
+        try {
+            assertEquals("Hello, I am Jarvis.", voice.normalizePronunciationForTts("Hello, I am J.A.R.V.I.S..").replace("..", "."))
+            assertEquals("Jarvis voice systems online.", voice.normalizePronunciationForTts("J.A.R.V.I.S voice systems online."))
+            assertEquals("Jarvis ready.", voice.normalizePronunciationForTts("J A R V I S ready."))
+        } finally {
+            voice.release()
+        }
+
+        val instaMatch = com.jarvis.app.domain.brain.DirectCommandMatcher.match("open love hacker instagram")
+        assertTrue(instaMatch is com.jarvis.app.domain.brain.DirectActionMatch.ToolCall)
+        val instaCall = instaMatch as com.jarvis.app.domain.brain.DirectActionMatch.ToolCall
+        assertEquals("open_url", instaCall.toolName)
+        assertEquals("https://www.instagram.com/_love__hacker__143_/", instaCall.args["url"])
+
+        val ytMatch = com.jarvis.app.domain.brain.DirectCommandMatcher.match("subscribe developer youtube")
+        assertTrue(ytMatch is com.jarvis.app.domain.brain.DirectActionMatch.ToolCall)
+        assertEquals(
+            "https://www.youtube.com/@_love__hacker__143_",
+            (ytMatch as com.jarvis.app.domain.brain.DirectActionMatch.ToolCall).args["url"]
+        )
+
+        val db = Room.inMemoryDatabaseBuilder(app, JarvisDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = JarvisRepository(db.jarvisDao())
+            val configStore = com.jarvis.app.data.local.ConfigStore(app)
+            val secretStore = com.jarvis.app.data.security.SecureSecretStore(app)
+            val httpTools = com.jarvis.app.data.network.JarvisHttpTools()
+            val telemetry = com.jarvis.app.platform.DeviceTelemetry(app)
+            val deviceController = com.jarvis.app.platform.DeviceController(app)
+            val firebaseAiService = com.jarvis.app.data.ai.FirebaseAiService()
+            val byoAiClient = com.jarvis.app.data.ai.ByoAiClient()
+            val remotePcClient = com.jarvis.app.platform.RemotePcClient(app)
+            val tvControlClient = com.jarvis.app.platform.TvControlClient()
+            val toolExecutor = com.jarvis.app.domain.brain.ToolExecutor(
+                repository = repo,
+                configStore = configStore,
+                httpTools = httpTools,
+                telemetry = telemetry,
+                deviceController = deviceController,
+                firebaseAiService = firebaseAiService,
+                remotePcClient = remotePcClient,
+                tvControlClient = tvControlClient
+            )
+            val orchestrator = com.jarvis.app.domain.brain.JarvisOrchestrator(
+                repository = repo,
+                configStore = configStore,
+                secretStore = secretStore,
+                firebaseAiService = firebaseAiService,
+                byoAiClient = byoAiClient,
+                toolExecutor = toolExecutor
+            )
+            val prompt = orchestrator.buildSystemPrompt(
+                config = com.jarvis.app.domain.model.BrainConfig(),
+                agentId = "auto",
+                facts = emptyList()
+            )
+            assertTrue(prompt.contains("Do NOT call general users \"Love Hacker\""))
+            assertTrue(prompt.contains("Boss"))
+            assertTrue(prompt.contains("Love Hacker"))
+            assertTrue(prompt.contains("Ghansham Raut"))
+            assertTrue(prompt.contains("Ganesh"))
+            assertTrue(prompt.contains("Shiwarpada"))
+            assertTrue(prompt.contains("Kaudasar"))
+            assertTrue(prompt.contains("Dindori"))
+            assertTrue(prompt.contains("Nashik"))
+            assertTrue(prompt.contains("_love__hacker__143_"))
+            assertTrue(prompt.contains("https://www.instagram.com/_love__hacker__143_/"))
+            assertTrue(prompt.contains("NEVER dump all developer info at once"))
+        } finally {
+            db.close()
+        }
+    }
+
     private fun waitForRuntimeIdle(
         runtime: com.jarvis.app.platform.JarvisAssistantRuntime,
         timeoutMs: Long = 3_000L

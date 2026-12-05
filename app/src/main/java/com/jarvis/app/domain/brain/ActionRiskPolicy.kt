@@ -60,6 +60,7 @@ object ActionRiskPolicy {
             "set_timer",
             "set_alarm",
             "navigate_to",
+            "open_url",
             "play_media",
             "wake_pc",
             "tv_control" -> ActionRiskAssessment(

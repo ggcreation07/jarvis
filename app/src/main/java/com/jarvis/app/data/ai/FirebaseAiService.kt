@@ -50,7 +50,7 @@ open class FirebaseAiService {
 
     companion object {
         private const val TAG = "FirebaseAiService"
-        private const val AI_TIMEOUT_MS = 60_000L
+        private const val AI_TIMEOUT_MS = 25_000L
         private const val MAX_TOOL_ROUNDS = 4
     }
 
@@ -201,6 +201,11 @@ open class FirebaseAiService {
                 "open_application",
                 "Open an installed Android application by name.",
                 mapOf("name" to Schema.string("App name, e.g. 'Spotify', 'YouTube', 'Calendar'"))
+            ),
+            entry(
+                "open_url",
+                "Open an https:// URL or social media profile in the browser or matching app.",
+                mapOf("url" to Schema.string("Full https:// URL to open"))
             ),
             entry(
                 "navigate_to",
@@ -559,6 +564,7 @@ open class FirebaseAiService {
         "set_alarm" -> "Setting alarm"
         "device_control" -> "Adjusting device"
         "open_application" -> "Opening app"
+        "open_url" -> "Opening link"
         "navigate_to" -> "Opening Maps"
         "play_media" -> "Starting media"
         "read_notifications" -> "Reading notifications"

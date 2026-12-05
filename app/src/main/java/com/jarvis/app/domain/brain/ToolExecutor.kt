@@ -859,6 +859,15 @@ class ToolExecutor(
                 }
                 if (outcome.ok) ok("open_application", outcome.summary) else fail("open_application", outcome.summary)
             }
+            "open_url" -> {
+                val url = strArg(args, "url").trim()
+                val outcome = if (url.isBlank()) {
+                    com.jarvis.app.platform.ActionOutcome(false, "Tell me which URL to open.")
+                } else {
+                    deviceController.openUrl(url)
+                }
+                if (outcome.ok) ok("open_url", outcome.summary) else fail("open_url", outcome.summary)
+            }
             "uninstall_app", "uninstall_application" -> {
                 val pkgOrName = strArg(args, "package").ifBlank { strArg(args, "name") }
                 val outcome = deviceController.requestUninstallApplication(pkgOrName)

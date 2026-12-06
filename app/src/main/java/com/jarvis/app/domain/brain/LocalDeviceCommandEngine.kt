@@ -37,7 +37,7 @@ class LocalDeviceCommandEngine(
 ) {
 
     fun match(rawInput: String): LocalCommandMatch? {
-        val text = rawInput.trim().replace(Regex("\\s+"), " ")
+        val text = DirectCommandMatcher.stripInvocationPrefix(rawInput.trim().replace(Regex("\\s+"), " "))
         if (text.isEmpty() || text.length > 140) return null
         if (containsUntrustedMarker(text)) return null
 

@@ -315,8 +315,11 @@ class ByoAiClient(
                     lowerBody.contains("credit balance") ||
                     lowerBody.contains("insufficient_quota") ||
                     lowerBody.contains("exceeded your current quota") ||
+                    lowerBody.contains("spending limit") ||
+                    lowerBody.contains("monthly limit") ||
                     lowerBody.contains("billing") ||
-                    lowerBody.contains("credits")
+                    lowerBody.contains("credits") ||
+                    lowerBody.contains("exhausted")
                 val until = now + 15 * 60_000L
                 modelCooldowns[mKey] = until
                 if (accountExhausted) {
@@ -1089,6 +1092,10 @@ class ByoAiClient(
                 if (bodyText.contains("insufficient_quota") ||
                     bodyText.contains("exceeded your current quota") ||
                     bodyText.contains("credit balance") ||
+                    bodyText.contains("spending limit") ||
+                    bodyText.contains("monthly limit") ||
+                    bodyText.contains("credits") ||
+                    bodyText.contains("exhausted") ||
                     bodyText.contains("billing")
                 ) {
                     KeyCheckStatus.QUOTA_EXCEEDED
@@ -1673,6 +1680,7 @@ class ByoAiClient(
             )
 
             var fallbackToPlainChat = false
+            var postToolFallbackExit = false
             var roundResult: OpenAiRoundParse? = null
 
             try {
@@ -1696,6 +1704,10 @@ class ByoAiClient(
                             rawBody = rawErr,
                             retryAfterMs = parseRetryAfterMs(resp)
                         )
+                        if (toolsExecutedCount > 0 && lastToolSummary.isNotBlank()) {
+                            postToolFallbackExit = true
+                            return@execute
+                        }
                         throw IllegalStateException(msg)
                     }
                     roundResult = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
@@ -1706,12 +1718,25 @@ class ByoAiClient(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IllegalStateException) {
+                if (toolsExecutedCount > 0 && lastToolSummary.isNotBlank()) {
+                    emit(AiStreamEvent.Completed(totalText.toString().trim().ifBlank { lastToolSummary }))
+                    return@flow
+                }
                 throw e
             } catch (e: IllegalArgumentException) {
                 throw e
             } catch (_: Exception) {
                 recordModelResult(providerId, validatedModel, KeyCheckStatus.NETWORK_ERROR)
+                if (toolsExecutedCount > 0 && lastToolSummary.isNotBlank()) {
+                    emit(AiStreamEvent.Completed(totalText.toString().trim().ifBlank { lastToolSummary }))
+                    return@flow
+                }
                 throw IllegalStateException("Network error while contacting $providerId.")
+            }
+
+            if (postToolFallbackExit) {
+                emit(AiStreamEvent.Completed(totalText.toString().trim().ifBlank { lastToolSummary }))
+                return@flow
             }
 
             if (fallbackToPlainChat) {

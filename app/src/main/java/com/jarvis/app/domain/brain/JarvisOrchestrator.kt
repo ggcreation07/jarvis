@@ -57,7 +57,7 @@ class JarvisOrchestrator(
     private val capabilityRegistry: DeviceCapabilityRegistry? = null,
     private val isFirebaseAiAvailable: () -> Boolean = { firebaseAiService.isAvailable() }
 ) {
-    internal var multiAiHedgeDelayMs: Long = 900L
+    internal var multiAiHedgeDelayMs: Long = 200L
     internal var ensembleFusionWaitMs: Long = 3500L
 
     private val localEngine = LocalDeviceCommandEngine(toolExecutor, capabilityRegistry)
@@ -1042,6 +1042,17 @@ class JarvisOrchestrator(
                 throw e
             } catch (e: Exception) {
                 val rawErr = e.localizedMessage ?: "$provider request failed."
+                recordFailureCooldownIfApplicable(
+                    AiBackendCandidate(providerId = provider, model = selectedModel, apiKey = userKey, supportsTools = toolsEnabledForTurn),
+                    rawErr
+                )
+                val recovered = buildRecoveryReplyFromActivities(activities)
+                if (recovered != null) {
+                    val state = if (activities.any { it.status == "awaiting_confirmation" }) "awaiting_confirmation" else "succeeded"
+                    repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, state, agentId, activities.size.coerceAtLeast(1), recovered.take(180)))
+                    send(TurnProgressEvent.Finished(recovered, agentId, activities.toList(), isError = false))
+                    return@channelFlow
+                }
                 val errMsg = byoAiClient.sanitizeSecret(rawErr, userKey)
                 repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, activities.size, errMsg))
                 send(TurnProgressEvent.Finished(errMsg, agentId, activities.toList(), isError = true))
@@ -1322,6 +1333,7 @@ class JarvisOrchestrator(
                     if (availablePool.size <= LARGE_CATALOG_THRESHOLD) {
                         availablePool.sortedByDescending { info ->
                             (if (info.id == preferredModel) 100 else 0) +
+                                modelSpeedPriorityBonus(info.id) +
                                 (if (info.supportsTools != false) 10 else 0)
                         }.map { it.id }
                     } else {
@@ -1417,18 +1429,20 @@ class JarvisOrchestrator(
             }
         }
         val priorityFamilies = listOf(
+            "flash",
+            "mini",
+            "instant",
+            "haiku",
             "grok",
-            "claude",
+            "llama-3.3",
             "gpt-4o",
             "gpt-5",
+            "claude",
             "gemini",
             "deepseek",
-            "llama-3.3",
             "qwen",
             "mistral",
-            ":free",
-            "flash",
-            "mini"
+            ":free"
         )
         for (family in priorityFamilies) {
             if (picked.size >= limit) break
@@ -1548,6 +1562,13 @@ class JarvisOrchestrator(
         } catch (e: Exception) {
             val rawErr = e.localizedMessage ?: "Couldn't reach ${candidate.providerId} right now."
             recordFailureCooldownIfApplicable(candidate, rawErr)
+            val recovered = buildRecoveryReplyFromActivities(activities)
+            if (recovered != null) {
+                val state = if (activities.any { it.status == "awaiting_confirmation" }) "awaiting_confirmation" else "succeeded"
+                repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, state, agentId, activities.size.coerceAtLeast(1), recovered.take(180)))
+                emitFinished(TurnProgressEvent.Finished(recovered, agentId, activities.toList(), isError = false))
+                return
+            }
             val errMsg = if (candidate.apiKey.isNotBlank()) {
                 byoAiClient.sanitizeSecret(rawErr, candidate.apiKey)
             } else {
@@ -1660,6 +1681,11 @@ class JarvisOrchestrator(
                 } catch (e: Exception) {
                     val raw = e.localizedMessage ?: "${candidate.providerId} request failed."
                     recordFailureCooldownIfApplicable(candidate, raw)
+                    val recovered = buildRecoveryReplyFromActivities(localActivities)
+                    if (recovered != null) {
+                        results.send(CandidateRaceOutcome.Success(idx, candidate, recovered, localActivities.toList()))
+                        return@launch
+                    }
                     val sanitized = if (candidate.apiKey.isNotBlank()) {
                         byoAiClient.sanitizeSecret(raw, candidate.apiKey)
                     } else {
@@ -1738,6 +1764,9 @@ class JarvisOrchestrator(
                             inFlightCount > 0
                         if (!shouldCollectMore) {
                             activeJobs.values.forEach { it.cancel() }
+                            if (outcome.replyText.isNotBlank()) {
+                                emitStreaming(outcome.replyText)
+                            }
                             return@coroutineScope outcome
                         }
                         val waitWindowMs = if (multiAiHedgeDelayMs < 200L) {
@@ -1760,6 +1789,15 @@ class JarvisOrchestrator(
                     errors.add("${outcome.candidate.providerId} (${outcome.candidate.model}): ${outcome.errorMessage}")
                     if (winnerRanSideEffect) {
                         activeJobs.values.forEach { it.cancel() }
+                        val recovered = buildRecoveryReplyFromActivities(outcome.partialActivities)
+                        if (recovered != null) {
+                            return@coroutineScope CandidateRaceOutcome.Success(
+                                index = outcome.index,
+                                candidate = outcome.candidate,
+                                replyText = recovered,
+                                activities = outcome.partialActivities
+                            )
+                        }
                         return@coroutineScope outcome
                     }
                     if (collectedSuccesses.isEmpty() && inFlightCount == 0 && nextToLaunch < candidates.size) {
@@ -2182,15 +2220,62 @@ class JarvisOrchestrator(
         return completed.ifBlank { "I couldn't generate a response for that right now. Please try rephrasing." }
     }
 
+    private fun modelSpeedPriorityBonus(modelId: String): Int {
+        val lower = modelId.lowercase(Locale.ROOT)
+        var score = 0
+        if (lower.contains("flash") || lower.contains("mini") || lower.contains("instant") ||
+            lower.contains("fast") || lower.contains("haiku") || lower.contains("8b") ||
+            lower.contains("nano") || lower.contains("lite")
+        ) {
+            score += 25
+        }
+        if (lower.contains("reasoning") || lower.contains("-r1") || lower.contains("405b") ||
+            lower.startsWith("o1") || lower.startsWith("o3")
+        ) {
+            score -= 15
+        }
+        return score
+    }
+
+    private fun buildRecoveryReplyFromActivities(localActivities: List<ToolActivityItem>): String? {
+        val completed = localActivities.filter {
+            it.status == "succeeded" || it.status == "awaiting_confirmation"
+        }
+        if (completed.isEmpty()) return null
+        return completed.joinToString(". ") { act ->
+            act.summary.trim().ifBlank { "${act.label.ifBlank { act.toolName }} completed." }
+        }
+    }
+
     private fun recordFailureCooldownIfApplicable(candidate: AiBackendCandidate, rawError: String) {
         val lower = rawError.lowercase(Locale.ROOT)
         val status = when {
-            lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") ->
-                KeyCheckStatus.RATE_LIMITED
-            lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("credit") || lower.contains("billing") || lower.contains("402") ->
-                KeyCheckStatus.QUOTA_EXCEEDED
-            lower.contains("vertex ai in firebase api") || lower.contains("not found") || lower.contains("does not support image") || lower.contains("unsupported") ->
-                KeyCheckStatus.GENERATION_UNAVAILABLE
+            lower.contains("402") ||
+                lower.contains("quota") ||
+                lower.contains("resource_exhausted") ||
+                lower.contains("spending limit") ||
+                lower.contains("monthly limit") ||
+                lower.contains("credit") ||
+                lower.contains("billing") ||
+                lower.contains("exhausted") -> KeyCheckStatus.QUOTA_EXCEEDED
+            lower.contains("429") ||
+                lower.contains("rate limit") ||
+                lower.contains("rate_limit") ||
+                lower.contains("ratelimit") ||
+                lower.contains("limit over") ||
+                lower.contains("too many requests") -> KeyCheckStatus.RATE_LIMITED
+            lower.contains("401") || lower.contains("invalid api key") || lower.contains("invalid_api_key") ->
+                KeyCheckStatus.INVALID_KEY
+            lower.contains("403") || lower.contains("permission denied") ->
+                KeyCheckStatus.PERMISSION_DENIED
+            lower.contains("503") ||
+                lower.contains("529") ||
+                lower.contains("overloaded") ||
+                lower.contains("temporarily unavailable") ||
+                lower.contains("vertex ai in firebase api") ||
+                lower.contains("not found") ||
+                lower.contains("does not support image") ||
+                lower.contains("unsupported") -> KeyCheckStatus.GENERATION_UNAVAILABLE
             else -> null
         }
         if (status != null) {

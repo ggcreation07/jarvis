@@ -55,8 +55,26 @@ object DirectCommandMatcher {
         ).containsMatchIn(outsideQuotes)
     }
 
+    internal fun stripInvocationPrefix(raw: String): String {
+        var cur = raw.trim()
+        val assistantPrefix = Regex(
+            "^(?:(?:hey|hi|hello|ok|okay|yo|arey|are|suno|please|pls|bro|bhai|अरे|सुनो)\\s+)*(?:jarvis|जार्विस)(?:[,:\\s]+|$)",
+            RegexOption.IGNORE_CASE
+        )
+        val politeLead = Regex("^(?:please|pls|bro|bhai)\\s+", RegexOption.IGNORE_CASE)
+        val trimmedAfterWake = assistantPrefix.replace(cur, "").trim()
+        if (trimmedAfterWake.isNotBlank()) {
+            cur = trimmedAfterWake
+        }
+        val trimmedAfterPolite = politeLead.replace(cur, "").trim()
+        if (trimmedAfterPolite.isNotBlank()) {
+            cur = trimmedAfterPolite
+        }
+        return cur
+    }
+
     fun match(rawInput: String): DirectActionMatch? {
-        val text = rawInput.trim().replace(Regex("\\s+"), " ")
+        val text = stripInvocationPrefix(rawInput.trim().replace(Regex("\\s+"), " "))
         if (text.isEmpty() || text.length > 90) return null
         val cleaned = text.trimEnd('?', '.', '!', '।').trim()
         if (cleaned.isEmpty()) return null
@@ -519,13 +537,15 @@ object DirectCommandMatcher {
             .find(cleaned)?.groupValues?.get(1)
             ?: Regex("^dial (?:number )?(.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:ko|la) (?:phone |mobile )?call (?:karo|kar|laga|lagao|kar do|kara)$", RegexOption.IGNORE_CASE)
+            ?: Regex("^(.+?) (?:ko|la|ke pass|pe|par) (?:phone |mobile )?call (?:karo|kar|laga|lagao|laga do|laga de|kar do|kar de|karna|kara)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^call (?:karo|kar|lagao) (.+)$", RegexOption.IGNORE_CASE)
+            ?: Regex("^(.+?) (?:ko|la) (?:phone|mobile) (?:karo|kar|laga|lagao|laga do|laga de|kar do|kar de|karna|kara)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^(.+?) (?:को|ला) (?:फ़ोन |फोन )?कॉल (?:करो|कर|करें|लगाओ|लगा|कर दो|करा)$")
+            ?: Regex("^(?:call|phone|dial) (?:karo|kar|lagao|laga do|kar do) (.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.get(1)
-            ?: Regex("^कॉल (?:करो|कर|करा) (.+)$")
+            ?: Regex("^(.+?) (?:को|ला) (?:फ़ोन |फोन )?(?:कॉल|फोन|फ़ोन) (?:करो|कर|करें|लगाओ|लगा|लगा दो|कर दो|करा)$")
+                .find(cleaned)?.groupValues?.get(1)
+            ?: Regex("^(?:कॉल|फोन|फ़ोन) (?:करो|कर|लगाओ|लगा दो|कर दो|करा) (.+)$")
                 .find(cleaned)?.groupValues?.get(1)
             ?: return null
 

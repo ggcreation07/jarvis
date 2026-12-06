@@ -44,14 +44,25 @@ class ConfigStore(private val context: Context) {
         } ?: ScreenConfig()
     }
 
+    private fun normalizeBrainConfig(decoded: BrainConfig): BrainConfig {
+        return if (!decoded.multiAiFastWinnerDefaultApplied) {
+            decoded.copy(
+                multiAiCombineResponsesEnabled = false,
+                multiAiFastWinnerDefaultApplied = true
+            )
+        } else {
+            decoded
+        }
+    }
+
     val brainConfig: Flow<BrainConfig> = context.jarvisDataStore.data.map { prefs ->
         prefs[KEY_BRAIN]?.let { raw ->
             try {
-                json.decodeFromString<BrainConfig>(raw)
+                normalizeBrainConfig(json.decodeFromString<BrainConfig>(raw))
             } catch (_: Exception) {
-                BrainConfig()
+                BrainConfig(multiAiCombineResponsesEnabled = false, multiAiFastWinnerDefaultApplied = true)
             }
-        } ?: BrainConfig()
+        } ?: BrainConfig(multiAiCombineResponsesEnabled = false, multiAiFastWinnerDefaultApplied = true)
     }
 
     suspend fun getScreenConfigOnce(): ScreenConfig = screenConfig.first()
@@ -74,12 +85,13 @@ class ConfigStore(private val context: Context) {
         context.jarvisDataStore.edit { prefs ->
             val current = prefs[KEY_BRAIN]?.let {
                 try {
-                    json.decodeFromString<BrainConfig>(it)
+                    normalizeBrainConfig(json.decodeFromString<BrainConfig>(it))
                 } catch (_: Exception) {
-                    BrainConfig()
+                    BrainConfig(multiAiCombineResponsesEnabled = false, multiAiFastWinnerDefaultApplied = true)
                 }
-            } ?: BrainConfig()
-            prefs[KEY_BRAIN] = json.encodeToString(transform(current))
+            } ?: BrainConfig(multiAiCombineResponsesEnabled = false, multiAiFastWinnerDefaultApplied = true)
+            val updated = transform(current).copy(multiAiFastWinnerDefaultApplied = true)
+            prefs[KEY_BRAIN] = json.encodeToString(updated)
         }
     }
 

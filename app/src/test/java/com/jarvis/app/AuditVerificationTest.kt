@@ -651,4 +651,280 @@ class AuditVerificationTest {
         secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "")
         secretStore.setSecret(SecureSecretStore.KEY_XAI, "")
     }
+
+    @Test
+    fun `default fast winner mode answers immediately from fastest healthy model and silences 429 models`(): Unit = runBlocking {
+        val defaultCfg = BrainConfig(activeProvider = "auto")
+        assertFalse("Default BrainConfig must use fastest-wins mode without synthesis delay", defaultCfg.multiAiCombineResponsesEnabled)
+
+        val slowLock = Object()
+        val fastServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val fastPort: Int
+        fastServer.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val bodyText = exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+            val model = runCatching { JSONObject(bodyText).optString("model") }.getOrDefault("")
+            val (code, cType, payload) = when {
+                path == "/xai/v1/chat/completions" -> Triple(
+                    429,
+                    "application/json",
+                    """{"error":{"message":"Your team has reached its monthly spending limit; rate limit over."}}"""
+                )
+                path == "/openrouter/chat" -> {
+                    synchronized(slowLock) { slowLock.wait(900L) }
+                    Triple(
+                        200,
+                        "text/event-stream",
+                        "data: ${JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Slow OpenRouter reply."))))}\n\ndata: [DONE]\n"
+                    )
+                }
+                path == "/groq/chat" -> Triple(
+                    200,
+                    "text/event-stream",
+                    "data: ${JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Instant fast Groq answer."))))}\n\ndata: [DONE]\n"
+                )
+                else -> Triple(404, "application/json", """{"error":{"message":"Unhandled $path ($model)"}}""")
+            }
+            val bytes = payload.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.set("Content-Type", cType)
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        fastServer.start()
+        fastPort = fastServer.address.port
+
+        try {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val db = JarvisDatabase.getInstance(app)
+            val repository = JarvisRepository(db.jarvisDao())
+            val configStore = ConfigStore(app)
+            val secretStore = SecureSecretStore(app)
+            val endpoints = object : ProviderEndpoints by testEndpoints() {
+                override fun xaiChatUrl() = "http://127.0.0.1:$fastPort/xai/v1/chat/completions"
+                override fun openRouterChatUrl() = "http://127.0.0.1:$fastPort/openrouter/chat"
+                override fun groqChatUrl() = "http://127.0.0.1:$fastPort/groq/chat"
+            }
+            val client = ByoAiClient(endpoints = endpoints)
+            val toolExecutor = ToolExecutor(
+                repository = repository,
+                configStore = configStore,
+                httpTools = JarvisHttpTools(),
+                telemetry = DeviceTelemetry(app),
+                deviceController = DeviceController(app),
+                firebaseAiService = FirebaseAiService(),
+                remotePcClient = RemotePcClient(app),
+                tvControlClient = TvControlClient()
+            )
+            val orchestrator = JarvisOrchestrator(
+                repository = repository,
+                configStore = configStore,
+                secretStore = secretStore,
+                firebaseAiService = FirebaseAiService(),
+                byoAiClient = client,
+                toolExecutor = toolExecutor,
+                isFirebaseAiAvailable = { false }
+            )
+
+            secretStore.setSecret(SecureSecretStore.KEY_XAI, "xai-spent-key")
+            secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "sk-or-slow-key")
+            secretStore.setSecret(SecureSecretStore.KEY_GROQ, "gsk-fast-key")
+            configStore.saveProviderModelsCache(
+                "xai",
+                listOf(DynamicModelInfo(id = "grok-3", providerId = "xai", supportsTools = true)),
+                System.currentTimeMillis()
+            )
+            configStore.saveProviderModelsCache(
+                "openrouter",
+                listOf(DynamicModelInfo(id = "anthropic/claude-3.5-sonnet", providerId = "openrouter", supportsTools = true)),
+                System.currentTimeMillis()
+            )
+            configStore.saveProviderModelsCache(
+                "groq",
+                listOf(DynamicModelInfo(id = "llama-3.3-70b-versatile", providerId = "groq", supportsTools = true)),
+                System.currentTimeMillis()
+            )
+
+            val startMs = System.currentTimeMillis()
+            val events = orchestrator.executeTurn(
+                rawUserInput = "What is the speed of light?",
+                attachedBitmap = null,
+                history = emptyList(),
+                brainConfig = defaultCfg
+            ).toList()
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            val finished = events.filterIsInstance<TurnProgressEvent.Finished>().last()
+            val streaming = events.filterIsInstance<TurnProgressEvent.StreamingText>().map { it.text }
+            assertFalse("Expected fast winner to succeed: ${finished.replyText}", finished.isError)
+            assertEquals("Instant fast Groq answer.", finished.replyText)
+            assertFalse(finished.replyText.contains("rate limit", ignoreCase = true))
+            assertFalse("Fast mode must not show 'Consulting' delay banner", streaming.any { it.startsWith("Consulting") || it.startsWith("Unifying") })
+            assertTrue("Expected fast winner to skip slow synthesis & finish quickly (${elapsedMs}ms)", elapsedMs < 650L)
+            assertTrue("Rate-limited/spending-limit xai model must be cooled down", client.isModelInCooldown("xai", "grok-3"))
+            assertTrue("Account-wide spending limit should cool down xai provider", client.isProviderInCooldown("xai"))
+
+            secretStore.setSecret(SecureSecretStore.KEY_XAI, "")
+            secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "")
+            secretStore.setSecret(SecureSecretStore.KEY_GROQ, "")
+            client.clearCooldownsForTest()
+        } finally {
+            synchronized(slowLock) { slowLock.notifyAll() }
+            fastServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `post tool 429 after executing tool cools down failing model and returns tool summary instead of rate limit error`(): Unit = runBlocking {
+        val xaiCalls = CopyOnWriteArrayList<Int>()
+        val postToolServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val serverPort: Int
+        postToolServer.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val req = exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+            val (code, cType, body) = when (path) {
+                "/xai/v1/chat/completions" -> {
+                    val callNum = xaiCalls.size + 1
+                    xaiCalls.add(callNum)
+                    if (!req.contains("\"role\":\"tool\"")) {
+                        val toolCallDelta = JSONObject()
+                            .put("id", "call_1")
+                            .put("index", 0)
+                            .put(
+                                "function",
+                                JSONObject()
+                                    .put("name", "make_call")
+                                    .put("arguments", """{"target":"darling"}""")
+                            )
+                        val chunk = JSONObject().put(
+                            "choices",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "delta",
+                                    JSONObject().put("tool_calls", JSONArray().put(toolCallDelta))
+                                )
+                            )
+                        )
+                        Triple(200, "text/event-stream", "data: $chunk\n\ndata: [DONE]\n")
+                    } else {
+                        Triple(429, "application/json", """{"error":{"message":"Rate limit over on grok-3"}}""")
+                    }
+                }
+                else -> Triple(404, "application/json", """{"error":{"message":"Unexpected $path"}}""")
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.set("Content-Type", cType)
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        postToolServer.start()
+        serverPort = postToolServer.address.port
+
+        try {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val db = JarvisDatabase.getInstance(app)
+            val repository = JarvisRepository(db.jarvisDao())
+            val configStore = ConfigStore(app)
+            val secretStore = SecureSecretStore(app)
+            val endpoints = object : ProviderEndpoints by testEndpoints() {
+                override fun xaiChatUrl() = "http://127.0.0.1:$serverPort/xai/v1/chat/completions"
+            }
+            val client = ByoAiClient(endpoints = endpoints)
+            val toolExecutor = ToolExecutor(
+                repository = repository,
+                configStore = configStore,
+                httpTools = JarvisHttpTools(),
+                telemetry = DeviceTelemetry(app),
+                deviceController = DeviceController(app),
+                firebaseAiService = FirebaseAiService(),
+                remotePcClient = RemotePcClient(app),
+                tvControlClient = TvControlClient()
+            )
+            val orchestrator = JarvisOrchestrator(
+                repository = repository,
+                configStore = configStore,
+                secretStore = secretStore,
+                firebaseAiService = FirebaseAiService(),
+                byoAiClient = client,
+                toolExecutor = toolExecutor,
+                isFirebaseAiAvailable = { false }
+            )
+
+            secretStore.setSecret(SecureSecretStore.KEY_XAI, "xai-post-tool-429")
+            configStore.saveProviderModelsCache(
+                "xai",
+                listOf(DynamicModelInfo(id = "grok-3", providerId = "xai", supportsTools = true)),
+                System.currentTimeMillis()
+            )
+
+            // Ask something that runs the LLM make_call tool round rather than DirectCommandMatcher
+            val events = orchestrator.executeTurn(
+                rawUserInput = "Could you please initiate a voice call to darling right away because it is urgent",
+                attachedBitmap = null,
+                history = emptyList(),
+                brainConfig = BrainConfig(activeProvider = "auto")
+            ).toList()
+
+            val finished = events.filterIsInstance<TurnProgressEvent.Finished>().last()
+            assertFalse("Post-tool 429 must never turn completed tool action into error: ${finished.replyText}", finished.isError)
+            assertFalse(
+                "Must never surface rate-limit text when action executed: ${finished.replyText}",
+                finished.replyText.contains("rate limit", ignoreCase = true) || finished.replyText.contains("429")
+            )
+            assertTrue("Expected make_call activity recorded", finished.activities.any { it.toolName == "make_call" })
+            assertTrue("Failing Grok model must still enter cooldown after post-tool 429", client.isModelInCooldown("xai", "grok-3"))
+
+            secretStore.setSecret(SecureSecretStore.KEY_XAI, "")
+            client.clearCooldownsForTest()
+        } finally {
+            postToolServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `direct command matcher handles wake prefixes and hinglish call phrases and configstore migrates to fast mode`(): Unit = runBlocking {
+        val phrases = listOf(
+            "darling ko call karo",
+            "Jarvis darling ko call karo",
+            "Jarvis, darling ko call karo",
+            "Hey Jarvis darling ko phone lagao",
+            "darling ko call kar do",
+            "darling ko phone karo"
+        )
+        for (phrase in phrases) {
+            val matched = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected direct call match for '$phrase'", matched)
+            assertEquals("make_call", matched?.toolName)
+            assertEquals("darling", matched?.args?.get("target")?.lowercase())
+        }
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = JarvisDatabase.getInstance(app)
+        val repo = JarvisRepository(db.jarvisDao())
+        val configStore = ConfigStore(app)
+        val toolExecutor = ToolExecutor(
+            repository = repo,
+            configStore = configStore,
+            httpTools = JarvisHttpTools(),
+            telemetry = DeviceTelemetry(app),
+            deviceController = DeviceController(app),
+            firebaseAiService = FirebaseAiService(),
+            remotePcClient = RemotePcClient(app),
+            tvControlClient = TvControlClient()
+        )
+        val localEngine = com.jarvis.app.domain.brain.LocalDeviceCommandEngine(toolExecutor)
+        val localMatch = localEngine.match("Jarvis, darling ko call karo") as? com.jarvis.app.domain.brain.LocalCommandMatch.ToolCommand
+        assertNotNull("Expected LocalDeviceCommandEngine to handle wake-prefixed comma call locally", localMatch)
+        assertEquals("make_call", localMatch?.toolName)
+        assertEquals("darling", localMatch?.args?.get("target")?.lowercase())
+
+        // Verify ConfigStore default & explicit opt-in persistence
+        val initialCfg = configStore.getBrainConfigOnce()
+        assertFalse("Fresh/migrated BrainConfig must default to fast-winner mode", initialCfg.multiAiCombineResponsesEnabled)
+        assertTrue(initialCfg.multiAiFastWinnerDefaultApplied)
+
+        configStore.updateBrainConfig { it.copy(multiAiCombineResponsesEnabled = true) }
+        val optedIn = configStore.getBrainConfigOnce()
+        assertTrue("Manual user opt-in to unify responses must persist", optedIn.multiAiCombineResponsesEnabled)
+        configStore.updateBrainConfig { it.copy(multiAiCombineResponsesEnabled = false) }
+    }
 }

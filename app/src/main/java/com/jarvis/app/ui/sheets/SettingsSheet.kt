@@ -1207,12 +1207,12 @@ private fun MultiAiEnsembleSection(
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                 Text(
-                    text = "Unify multi-model replies into one",
+                    text = "Unify multiple model replies (slower)",
                     style = MaterialTheme.typography.bodyMedium,
                     color = hud.textPrimary
                 )
                 Text(
-                    text = "Combines answers from multiple responding models (e.g. Grok + OpenRouter) into a single Jarvis reply.",
+                    text = "Off (Fastest): First smart healthy model answers immediately and skips slower or rate-limited ones.",
                     style = MaterialTheme.typography.labelSmall,
                     color = hud.textSecondary
                 )

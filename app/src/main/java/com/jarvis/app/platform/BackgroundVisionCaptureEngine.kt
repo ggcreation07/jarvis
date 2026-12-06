@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 class BackgroundVisionCaptureEngine(private val context: Context) {
@@ -23,7 +24,7 @@ class BackgroundVisionCaptureEngine(private val context: Context) {
      * Captures a silent, headless background photo using either FRONT or BACK camera
      * without displaying any preview UI on screen.
      */
-    suspend fun captureBackgroundPhoto(facingFront: Boolean): Bitmap? {
+    suspend fun captureBackgroundPhoto(facingFront: Boolean, timeoutMs: Long = 8_000L): Bitmap? {
         val manager = cameraManager ?: return null
         val cameraId = resolveCameraId(manager, facingFront) ?: return null
 
@@ -31,98 +32,111 @@ class BackgroundVisionCaptureEngine(private val context: Context) {
         val backgroundHandler = Handler(backgroundThread.looper)
 
         return try {
-            suspendCancellableCoroutine { continuation ->
-                val imageReader = ImageReader.newInstance(1280, 720, ImageFormat.JPEG, 2)
-                var readerListenerInvoked = false
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { continuation ->
+                    val imageReader = ImageReader.newInstance(1280, 720, ImageFormat.JPEG, 2)
+                    var readerListenerInvoked = false
+                    var activeCamera: CameraDevice? = null
 
-                imageReader.setOnImageAvailableListener({ reader ->
-                    if (readerListenerInvoked) return@setOnImageAvailableListener
-                    readerListenerInvoked = true
-                    var bitmap: Bitmap? = null
-                    try {
-                        val image = reader.acquireLatestImage()
-                        if (image != null) {
-                            val buffer = image.planes[0].buffer
-                            val bytes = ByteArray(buffer.remaining())
-                            buffer.get(bytes)
-                            image.close()
-                            bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    fun finish(result: Bitmap?) {
+                        runCatching { activeCamera?.close() }
+                        runCatching { imageReader.close() }
+                        if (continuation.isActive) {
+                            continuation.resume(result)
                         }
-                    } catch (e: Exception) {
-                        Log.e("JarvisVision", "Failed to decode background capture", e)
-                    } finally {
-                        runCatching { reader.close() }
                     }
-                    if (continuation.isActive) {
-                        continuation.resume(bitmap)
-                    }
-                }, backgroundHandler)
 
-                try {
-                    manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                        override fun onOpened(camera: CameraDevice) {
-                            try {
-                                val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                    addTarget(imageReader.surface)
-                                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                }
-
-                                camera.createCaptureSession(
-                                    listOf(imageReader.surface),
-                                    object : android.hardware.camera2.CameraCaptureSession.StateCallback() {
-                                        override fun onConfigured(session: android.hardware.camera2.CameraCaptureSession) {
-                                            try {
-                                                session.capture(
-                                                    captureBuilder.build(),
-                                                    object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
-                                                        override fun onCaptureCompleted(
-                                                            session: android.hardware.camera2.CameraCaptureSession,
-                                                            request: CaptureRequest,
-                                                            result: android.hardware.camera2.TotalCaptureResult
-                                                        ) {
-                                                            runCatching { camera.close() }
-                                                        }
-                                                    },
-                                                    backgroundHandler
-                                                )
-                                            } catch (e: Exception) {
-                                                runCatching { camera.close() }
-                                                if (continuation.isActive) continuation.resume(null)
-                                            }
-                                        }
-
-                                        override fun onConfigureFailed(session: android.hardware.camera2.CameraCaptureSession) {
-                                            runCatching { camera.close() }
-                                            if (continuation.isActive) continuation.resume(null)
-                                        }
-                                    },
-                                    backgroundHandler
-                                )
-                            } catch (e: Exception) {
-                                runCatching { camera.close() }
-                                if (continuation.isActive) continuation.resume(null)
+                    imageReader.setOnImageAvailableListener({ reader ->
+                        if (readerListenerInvoked) return@setOnImageAvailableListener
+                        readerListenerInvoked = true
+                        var bitmap: Bitmap? = null
+                        try {
+                            val image = reader.acquireLatestImage()
+                            if (image != null) {
+                                val buffer = image.planes[0].buffer
+                                val bytes = ByteArray(buffer.remaining())
+                                buffer.get(bytes)
+                                image.close()
+                                bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                             }
+                        } catch (e: Exception) {
+                            Log.e("JarvisVision", "Failed to decode background capture", e)
                         }
-
-                        override fun onDisconnected(camera: CameraDevice) {
-                            runCatching { camera.close() }
-                            if (continuation.isActive) continuation.resume(null)
-                        }
-
-                        override fun onError(camera: CameraDevice, error: Int) {
-                            runCatching { camera.close() }
-                            if (continuation.isActive) continuation.resume(null)
-                        }
+                        finish(bitmap)
                     }, backgroundHandler)
-                } catch (e: SecurityException) {
-                    if (continuation.isActive) continuation.resume(null)
-                } catch (e: Exception) {
-                    if (continuation.isActive) continuation.resume(null)
-                }
 
-                continuation.invokeOnCancellation {
-                    runCatching { backgroundThread.quitSafely() }
+                    try {
+                        manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                            override fun onOpened(camera: CameraDevice) {
+                                activeCamera = camera
+                                try {
+                                    val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                        addTarget(imageReader.surface)
+                                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                    }
+
+                                    @Suppress("DEPRECATION")
+                                    camera.createCaptureSession(
+                                        listOf(imageReader.surface),
+                                        object : android.hardware.camera2.CameraCaptureSession.StateCallback() {
+                                            override fun onConfigured(session: android.hardware.camera2.CameraCaptureSession) {
+                                                try {
+                                                    session.capture(
+                                                        captureBuilder.build(),
+                                                        object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
+                                                            override fun onCaptureCompleted(
+                                                                session: android.hardware.camera2.CameraCaptureSession,
+                                                                request: CaptureRequest,
+                                                                result: android.hardware.camera2.TotalCaptureResult
+                                                            ) {
+                                                                runCatching { camera.close() }
+                                                            }
+                                                        },
+                                                        backgroundHandler
+                                                    )
+                                                } catch (e: Exception) {
+                                                    Log.e("JarvisVision", "Capture failed", e)
+                                                    finish(null)
+                                                }
+                                            }
+
+                                            override fun onConfigureFailed(session: android.hardware.camera2.CameraCaptureSession) {
+                                                finish(null)
+                                            }
+                                        },
+                                        backgroundHandler
+                                    )
+                                } catch (e: Exception) {
+                                    Log.e("JarvisVision", "Session setup failed", e)
+                                    finish(null)
+                                }
+                            }
+
+                            override fun onDisconnected(camera: CameraDevice) {
+                                activeCamera = camera
+                                finish(null)
+                            }
+
+                            override fun onError(camera: CameraDevice, error: Int) {
+                                activeCamera = camera
+                                finish(null)
+                            }
+                        }, backgroundHandler)
+                    } catch (e: SecurityException) {
+                        Log.w("JarvisVision", "Camera permission denied for background capture", e)
+                        finish(null)
+                    } catch (e: Exception) {
+                        Log.e("JarvisVision", "openCamera failed", e)
+                        finish(null)
+                    }
+
+                    continuation.invokeOnCancellation {
+                        runCatching { activeCamera?.close() }
+                        runCatching { imageReader.close() }
+                        runCatching { backgroundThread.quitSafely() }
+                    }
                 }
             }
         } finally {

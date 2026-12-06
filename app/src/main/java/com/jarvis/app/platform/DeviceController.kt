@@ -1,6 +1,7 @@
 package com.jarvis.app.platform
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationManager
 import android.app.SearchManager
 import android.app.role.RoleManager
@@ -10,6 +11,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
@@ -439,44 +441,102 @@ class DeviceController(private val context: Context) {
         return openSettingsScreen(Settings.ACTION_BATTERY_SAVER_SETTINGS, "Battery settings")
     }
 
-    fun openDefaultAssistantSettings(): ActionOutcome {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val roleManager = runCatching { context.getSystemService(RoleManager::class.java) }.getOrNull()
-            if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)) {
-                val roleIntent = runCatching {
-                    roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT)
-                }.getOrNull()?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (roleIntent != null) {
-                    try {
-                        context.startActivity(roleIntent)
-                        return ActionOutcome(true, "Opened Assistant Role selection dialog.")
-                    } catch (e: Exception) {
-                        Log.w("DeviceController", "Role intent start failed", e)
-                    }
-                }
-            }
-        }
+    fun createAssistantRoleRequestIntent(): Intent? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val roleManager = runCatching { context.getSystemService(RoleManager::class.java) }.getOrNull()
+            ?: return null
+        val available = runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)
+        if (!available) return null
+        return runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT) }.getOrNull()
+    }
 
+    internal fun buildDefaultAssistantSettingsCandidates(): List<Intent> = listOf(
+        Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+        Intent("android.settings.VOICE_ASSISTANT_SETTINGS"),
+        Intent("android.settings.ASSIST_GESTURE_SETTINGS"),
+        Intent("miui.intent.action.PREFERRED_APP"),
+        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.applications.PreferredSettings")),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+        Intent(Settings.ACTION_SETTINGS)
+    )
+
+    private fun unwrapActivity(candidate: Context?): Activity? {
+        var current = candidate
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
+    }
+
+    fun openDefaultAssistantSettings(hostContext: Context? = null): ActionOutcome {
+        return launchSettingsCandidates(
+            candidates = buildDefaultAssistantSettingsCandidates(),
+            hostContext = hostContext,
+            successMessage = "Opened Default Assistant settings.",
+            failureMessage = "Couldn't open Default Assistant settings."
+        )
+    }
+
+    fun openManageDefaultAppsSettings(hostContext: Context? = null): ActionOutcome {
         val candidates = listOf(
-            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
             Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
-            Intent("android.settings.VOICE_ASSISTANT_SETTINGS"),
-            Intent("android.settings.ASSIST_GESTURE_SETTINGS"),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
             Intent("miui.intent.action.PREFERRED_APP"),
             Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.applications.PreferredSettings")),
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
             Intent(Settings.ACTION_SETTINGS)
         )
-        for (intent in candidates) {
-            try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                return ActionOutcome(true, "Opened Default Assistant settings.")
-            } catch (_: Exception) {
-                // Try next candidate
+        return launchSettingsCandidates(
+            candidates = candidates,
+            hostContext = hostContext,
+            successMessage = "Opened Default Apps settings.",
+            failureMessage = "Couldn't open Default Apps settings."
+        )
+    }
+
+    private fun launchSettingsCandidates(
+        candidates: List<Intent>,
+        hostContext: Context?,
+        successMessage: String,
+        failureMessage: String
+    ): ActionOutcome {
+        val hostActivity = unwrapActivity(hostContext)
+        val launchContext: Context = hostActivity ?: context
+
+        fun tryStartCandidate(intent: Intent): Boolean {
+            return try {
+                val prepared = Intent(intent)
+                if (hostActivity == null) {
+                    prepared.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                launchContext.startActivity(prepared)
+                true
+            } catch (e: Exception) {
+                Log.d("DeviceController", "Settings candidate failed: ${intent.action ?: intent.component}", e)
+                false
             }
         }
-        return ActionOutcome(false, "Couldn't open Default Assistant settings.")
+
+        // Pass 1: Prefer intents that cleanly resolve on this device/OEM.
+        for (intent in candidates) {
+            val resolves = runCatching {
+                context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null
+            }.getOrDefault(false)
+            if (resolves && tryStartCandidate(intent)) {
+                return ActionOutcome(true, successMessage)
+            }
+        }
+
+        // Pass 2: Direct fallback (covers OEMs with package visibility filtering or test shadows).
+        for (intent in candidates) {
+            if (tryStartCandidate(intent)) {
+                return ActionOutcome(true, successMessage)
+            }
+        }
+
+        return ActionOutcome(false, failureMessage)
     }
 
     fun setBluetoothEnabled(enable: Boolean): ActionOutcome {

@@ -361,6 +361,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshServiceStatus()
+        viewModel.markPermissionsUpdated()
         viewModel.refreshCalendarIfEnabled()
     }
 

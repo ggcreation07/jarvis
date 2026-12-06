@@ -286,7 +286,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openAccessibilitySettings() = runtime.openAccessibilitySettings()
 
-    fun openDefaultAssistantSettings() = runtime.openDefaultAssistantSettings()
+    fun openDefaultAssistantSettings(hostContext: android.content.Context? = null) =
+        runtime.openDefaultAssistantSettings(hostContext)
+
+    fun openManageDefaultAppsSettings(hostContext: android.content.Context? = null) =
+        runtime.openManageDefaultAppsSettings(hostContext)
+
+    fun createAssistantRoleRequestIntent() = deviceController.createAssistantRoleRequestIntent()
 
     fun setBluetoothEnabled(enable: Boolean) {
         val outcome = deviceController.setBluetoothEnabled(enable)

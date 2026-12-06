@@ -213,6 +213,7 @@ object DirectCommandMatcher {
         }
         matchMessageCommand(cleaned)?.let { return it }
         matchCallCommand(cleaned, lower)?.let { return it }
+        matchCurrentLocationQuery(cleaned, lower)?.let { return it }
 
         // Quick Timer: "set a 5 minute timer" / "timer 30 seconds"
         val timerMin = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:min|minute|minutes)\\s*timer$").find(lower)
@@ -538,17 +539,64 @@ object DirectCommandMatcher {
         return DirectActionMatch.ToolCall("make_call", mapOf("target" to target))
     }
 
-    private fun matchVisionQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
-        val isFront = lower.contains("front") || lower.contains("selfie") || lower.contains("face") || lower.contains("kaisa dikh") || lower.contains("mera photo") || lower.contains("mujhe dekho") || lower.contains("सामने") || lower.contains("चेहरा") || lower.contains("स्वयं")
-        val isBack = lower.contains("back") || lower.contains("rear") || lower.contains("samne kya") || lower.contains("kya rakha") || lower.contains("dekh kar") || lower.contains("ye kya") || lower.contains("सामने क्या") || lower.contains("पीछे") || lower.contains("हे बघा")
-
-        val matched = isFront || isBack ||
-            lower.contains("kya dikh") || lower.contains("dekh kar batao") || lower.contains("camera open") ||
-            lower.contains("कहाँ देख") || lower.contains("क्या दिख रहा") || lower.contains("कॅमेरा")
-
+    private fun matchCurrentLocationQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
+        if (lower.contains("settings") || cleaned.contains("सेटिंग")) return null
+        val matched = Regex("^(?:what(?:'s| is) )?(?:my )?(?:current |live |exact )?(?:location|gps location|address)(?: right now)?$").matches(lower) ||
+            Regex("^(?:get|show|tell|find|check|give)(?: me)? (?:my )?(?:current |live )?(?:location|address)$").matches(lower) ||
+            Regex("^where am i(?: right now)?$").matches(lower) ||
+            Regex("^(?:meri|mera|apni|hamari)? ?(?:current |live |abhi ki )?location (?:kya hai|batao|bata do|dikhao|check karo)$").matches(lower) ||
+            Regex("^(?:main|mein|hum|abhi main|abhi mein) (?:kahan|kaha) (?:hu|hun|hoon|hu abhi|par hu)$").matches(lower) ||
+            Regex("^(?:मेरी|हमारी|अपनी) (?:करेंट |वर्तमान |लाइव )?लोकेशन (?:क्या है|बताओ|बताएं|दिखाओ)$").matches(cleaned) ||
+            Regex("^(?:मैं|हम) (?:अभी )?(?:कहाँ|कहां) (?:हूँ|हूं)$").matches(cleaned) ||
+            Regex("^(?:माझी|सध्याची) लोकेशन (?:काय आहे|सांग|सांगा)$").matches(cleaned) ||
+            Regex("^मी (?:सध्या )?कुठे आहे$").matches(cleaned)
         if (!matched) return null
+        return DirectActionMatch.ToolCall("get_current_location", emptyMap())
+    }
+
+    private fun matchVisionQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
+        val isFront = Regex("\\b(?:front|selfie)\\s*(?:cam|camera)\\b").containsMatchIn(lower) ||
+            Regex("\\b(?:main|mai|me|mein)\\s+kais[aei]\\s+dikh").containsMatchIn(lower) ||
+            Regex("\\bhow\\s+do\\s+i\\s+look\\b").containsMatchIn(lower) ||
+            Regex("\\bhow\\s+i\\s+look\\b").containsMatchIn(lower) ||
+            Regex("\\blook\\s+at\\s+me\\b").containsMatchIn(lower) ||
+            Regex("\\bcheck\\s+my\\s+(?:face|look|appearance|hair)\\b").containsMatchIn(lower) ||
+            Regex("\\b(?:mera\\s+chehra|mujhko\\s+dekho|mujhe\\s+dekho|mujhe\\s+dekh|meri\\s+shakal)\\b").containsMatchIn(lower) ||
+            cleaned.contains("मैं कैसा दिख") ||
+            cleaned.contains("मैं कैसी दिख") ||
+            cleaned.contains("मेरा चेहरा") ||
+            cleaned.contains("मुझे देख") ||
+            cleaned.contains("फ्रंट कैमरा") ||
+            cleaned.contains("फ्रंट कॅमेरा") ||
+            cleaned.contains("माझा चेहरा") ||
+            cleaned.contains("मी कसा दिस")
+
+        val isBack = Regex("\\b(?:back|rear)\\s*(?:cam|camera)\\b").containsMatchIn(lower) ||
+            Regex("\\b(?:mere\\s+)?samne\\s+kya\\b").containsMatchIn(lower) ||
+            Regex("\\bwhat(?:'s| is)\\s+in\\s+front\\s+of\\s+(?:me|camera|the camera)\\b").containsMatchIn(lower) ||
+            Regex("\\bwhat\\s+do\\s+you\\s+see\\b").containsMatchIn(lower) ||
+            Regex("\\b(?:yeh|ye)\\s+kya\\s+(?:hai|rakha|cheez)\\b").containsMatchIn(lower) ||
+            Regex("\\bwhat\\s+(?:is\\s+this|object\\s+is\\s+this)\\b").containsMatchIn(lower) ||
+            Regex("\\b(?:camera|cam)\\s+(?:open\\s+karke|se|ke\\s+through)\\s+(?:dekh|batao|bata)\\b").containsMatchIn(lower) ||
+            Regex("\\bdekh\\s*(?:kar|ke)\\s+batao\\b").containsMatchIn(lower) ||
+            Regex("\\bcamera\\s+(?:khol\\s*ke|open\\s+kar\\s*ke)\\b").containsMatchIn(lower) ||
+            cleaned.contains("सामने क्या") ||
+            cleaned.contains("बैक कैमरा") ||
+            cleaned.contains("रियर कैमरा") ||
+            cleaned.contains("क्या दिख रहा") ||
+            cleaned.contains("देख कर बताओ") ||
+            cleaned.contains("देखकर बताओ") ||
+            cleaned.contains("कैमरा से देख") ||
+            cleaned.contains("हे काय आहे") ||
+            cleaned.contains("समोर काय") ||
+            cleaned.contains("कॅमेऱ्याने बघ")
+
+        if (!isFront && !isBack) return null
         val facing = if (isFront && !isBack) "front" else "back"
-        val queryPrompt = cleaned.ifBlank { if (facing == "front") "What do I look like right now?" else "What is in front of the camera?" }
+        val queryPrompt = cleaned.ifBlank {
+            if (facing == "front") "Look at me through the front camera and tell me how I look."
+            else "Look through the back camera and describe what you see in front of me."
+        }
         return DirectActionMatch.ToolCall("capture_vision_photo", mapOf("facing" to facing, "prompt" to queryPrompt))
     }
 }

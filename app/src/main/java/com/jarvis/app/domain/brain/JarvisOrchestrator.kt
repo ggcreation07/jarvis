@@ -58,7 +58,7 @@ class JarvisOrchestrator(
     private val isFirebaseAiAvailable: () -> Boolean = { firebaseAiService.isAvailable() }
 ) {
     internal var multiAiHedgeDelayMs: Long = 900L
-    internal var ensembleFusionWaitMs: Long = 400L
+    internal var ensembleFusionWaitMs: Long = 3500L
 
     private val localEngine = LocalDeviceCommandEngine(toolExecutor, capabilityRegistry)
     private val followUpEngine = LocalFollowUpEngine(toolExecutor, capabilityRegistry)
@@ -67,9 +67,9 @@ class JarvisOrchestrator(
     private companion object {
         const val LARGE_CATALOG_THRESHOLD = 8
         const val MAX_AUTO_MODELS_PER_OVERSIZED_PROVIDER = 6
-        const val MAX_INITIAL_CONCURRENT_CANDIDATES = 12
+        const val MAX_INITIAL_CONCURRENT_CANDIDATES = 16
         const val MAX_ENSEMBLE_SYNTHESIS_INPUTS = 5
-        const val SYNTHESIS_TIMEOUT_MS = 2500L
+        const val SYNTHESIS_TIMEOUT_MS = 5500L
     }
 
     private data class AiBackendCandidate(
@@ -117,7 +117,8 @@ class JarvisOrchestrator(
         attachedBitmap: Bitmap?,
         history: List<ChatMessageItem>,
         brainConfig: BrainConfig,
-        isVoiceTurn: Boolean = false
+        isVoiceTurn: Boolean = false,
+        acousticMetrics: VoiceAcousticMetrics? = null
     ): Flow<TurnProgressEvent> = channelFlow {
         val (agentId, cleanInput) = parseAgentMention(rawUserInput, brainConfig.selectedAgentId)
         val detectedLang = languageDetectionManager.detect(
@@ -127,8 +128,32 @@ class JarvisOrchestrator(
             autoDetect = brainConfig.autoLanguageDetectionEnabled
         ).language
         toolExecutor.conversationContextManager.recordDetectedLanguage(detectedLang)
+        val detectedEmotion = if (brainConfig.emotionDetectionEnabled) {
+            VoiceEmotionAnalyzer.analyze(cleanInput, acousticMetrics)
+        } else {
+            null
+        }
+        val isBossSpeaker = isBossUserMessage(cleanInput)
         val safeObjective = TaskContextSanitizer.sanitizeSummaryText(cleanInput).take(120)
         send(TurnProgressEvent.AgentSelected(agentId))
+
+        var activeBitmap: Bitmap? = attachedBitmap
+        var effectiveUserPrompt = cleanInput
+        val priorTurns = history.filter { !it.isError && it.content.isNotBlank() }.map { it.role to it.content }
+        val facts = repository.getFactsOnce()
+
+        toolExecutor.visionImageAnalyzer = { bitmap, queryPrompt, facing ->
+            analyzeCapturedVisionBitmap(
+                bitmap = bitmap,
+                prompt = buildVisionAnalysisPrompt(queryPrompt, facing),
+                brainConfig = brainConfig,
+                agentId = agentId,
+                facts = facts.map { it.text },
+                priorTurns = priorTurns,
+                isVoiceTurn = isVoiceTurn,
+                detectedEmotion = detectedEmotion
+            )
+        }
 
         val taskId = "task_${System.currentTimeMillis()}"
         val activities = mutableListOf<ToolActivityItem>()
@@ -740,66 +765,104 @@ class JarvisOrchestrator(
             // 1B. Single-step fast local command match (Phase 6A)
             val localMatch = localEngine.match(cleanInput)
             if (localMatch != null) {
-                val actName = when (localMatch) {
-                    is LocalCommandMatch.ToolCommand -> localMatch.toolName
-                    is LocalCommandMatch.RestrictedAction -> "device_control"
-                }
-                val actId = "act_${System.currentTimeMillis()}"
-                activities.add(ToolActivityItem(actId, actName, actName.replace("_", " "), "running"))
-                send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
-                val execRes = localEngine.executeMatch(localMatch) { effect ->
-                    send(TurnProgressEvent.SideEffect(effect))
-                }
-                val shouldAdaptPhase6e = !execRes.awaitingConfirmation && (
-                    actName == "read_notifications" ||
-                        execRes.summary.contains("exposes no accessible text", ignoreCase = true)
+                if (localMatch is LocalCommandMatch.ToolCommand && localMatch.toolName == "capture_vision_photo") {
+                    val facing = localMatch.args["facing"] ?: "back"
+                    val facingFront = facing.equals("front", ignoreCase = true)
+                    val actId = "act_${System.currentTimeMillis()}"
+                    activities.add(ToolActivityItem(actId, "capture_vision_photo", "Checking $facing camera view silently", "running"))
+                    send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+
+                    if (!toolExecutor.hasCameraPermission()) {
+                        val permMsg = "Camera permission is required so I can look through the $facing camera in the background. Please grant Camera permission in Settings."
+                        activities[0] = activities[0].copy(status = "failed", summary = permMsg)
+                        send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+                        repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 1, permMsg))
+                        send(TurnProgressEvent.Finished(permMsg, agentId, activities.toList(), isError = true))
+                        return@channelFlow
+                    }
+
+                    val capturedBitmap = toolExecutor.captureVisionBitmap(facingFront)
+                    if (capturedBitmap == null) {
+                        val failMsg = "Could not capture $facing camera frame in the background. Check camera permission or close another app using the camera."
+                        activities[0] = activities[0].copy(status = "failed", summary = failMsg)
+                        send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+                        repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 1, failMsg))
+                        send(TurnProgressEvent.Finished(failMsg, agentId, activities.toList(), isError = true))
+                        return@channelFlow
+                    }
+
+                    activities[0] = activities[0].copy(
+                        status = "succeeded",
+                        summary = "Captured $facing camera frame silently; analyzing your question…"
                     )
-                val adaptedSummary = if (shouldAdaptPhase6e) {
-                    NaturalLanguageReplyAdapter.adapt(
-                        summary = execRes.summary,
-                        targetLanguage = detectedLang,
-                        userInput = cleanInput,
-                        matchSpeakingStyle = brainConfig.matchSpeakingStyleEnabled
+                    send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+                    activeBitmap = capturedBitmap
+                    effectiveUserPrompt = buildVisionAnalysisPrompt(
+                        userQuery = localMatch.args["prompt"].orEmpty().ifBlank { cleanInput },
+                        facing = facing
                     )
                 } else {
-                    execRes.summary
-                }
-                activities[0] = activities[0].copy(
-                    status = when {
-                        execRes.ok -> "succeeded"
-                        execRes.awaitingConfirmation -> "awaiting_confirmation"
-                        else -> "failed"
-                    },
-                    summary = adaptedSummary
-                )
-                send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
-                repository.upsertTaskRecord(
-                    TaskRecordItem(
-                        id = taskId,
-                        objective = safeObjective,
-                        state = when {
+                    val actName = when (localMatch) {
+                        is LocalCommandMatch.ToolCommand -> localMatch.toolName
+                        is LocalCommandMatch.RestrictedAction -> "device_control"
+                    }
+                    val actId = "act_${System.currentTimeMillis()}"
+                    activities.add(ToolActivityItem(actId, actName, actName.replace("_", " "), "running"))
+                    send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+                    val execRes = localEngine.executeMatch(localMatch) { effect ->
+                        send(TurnProgressEvent.SideEffect(effect))
+                    }
+                    val shouldAdaptPhase6e = !execRes.awaitingConfirmation && (
+                        actName == "read_notifications" ||
+                            execRes.summary.contains("exposes no accessible text", ignoreCase = true)
+                        )
+                    val adaptedSummary = if (shouldAdaptPhase6e) {
+                        NaturalLanguageReplyAdapter.adapt(
+                            summary = execRes.summary,
+                            targetLanguage = detectedLang,
+                            userInput = cleanInput,
+                            matchSpeakingStyle = brainConfig.matchSpeakingStyleEnabled
+                        )
+                    } else {
+                        execRes.summary
+                    }
+                    activities[0] = activities[0].copy(
+                        status = when {
                             execRes.ok -> "succeeded"
                             execRes.awaitingConfirmation -> "awaiting_confirmation"
-                            else -> "suspended"
+                            else -> "failed"
                         },
-                        agentId = agentId,
-                        stepsCount = 1,
                         summary = adaptedSummary
                     )
-                )
-                send(
-                    TurnProgressEvent.Finished(
-                        replyText = adaptedSummary,
-                        agentId = agentId,
-                        activities = activities.toList(),
-                        isError = !execRes.ok && !execRes.awaitingConfirmation
+                    send(TurnProgressEvent.ToolActivitiesUpdated(activities.toList()))
+                    repository.upsertTaskRecord(
+                        TaskRecordItem(
+                            id = taskId,
+                            objective = safeObjective,
+                            state = when {
+                                execRes.ok -> "succeeded"
+                                execRes.awaitingConfirmation -> "awaiting_confirmation"
+                                else -> "suspended"
+                            },
+                            agentId = agentId,
+                            stepsCount = 1,
+                            summary = adaptedSummary
+                        )
                     )
-                )
-                return@channelFlow
+                    send(
+                        TurnProgressEvent.Finished(
+                            replyText = adaptedSummary,
+                            agentId = agentId,
+                            activities = activities.toList(),
+                            isError = !execRes.ok && !execRes.awaitingConfirmation
+                        )
+                    )
+                    return@channelFlow
+                }
             }
         }
 
-        // 2. Build rich grounded system prompt with user memory & agent instructions
+        // 2. Build rich grounded system prompt with user memory, emotion context & agent instructions
         val provider = brainConfig.activeProvider
         val selectedByoModel = brainConfig.activeModel.trim()
         val cachedByoModels = if (provider !in setOf("auto", "firebase_ai") && provider in BYO_LLM_PROVIDER_IDS) {
@@ -810,20 +873,20 @@ class JarvisOrchestrator(
         val cachedByoModelInfo = cachedByoModels?.models?.firstOrNull { it.id == selectedByoModel }
         val isOpenAiCompatibleByo = provider !in setOf("auto", "firebase_ai", "gemini", "anthropic")
         val toolsEnabledForTurn = when (provider) {
-            "auto", "firebase_ai" -> true
+            "auto", "firebase_ai" -> activeBitmap == null
             "gemini", "anthropic" -> false
-            else -> isOpenAiCompatibleByo && (cachedByoModelInfo?.supportsTools != false)
+            else -> activeBitmap == null && isOpenAiCompatibleByo && (cachedByoModelInfo?.supportsTools != false)
         }
 
-        val facts = repository.getFactsOnce()
         val systemPrompt = buildSystemPrompt(
             config = brainConfig,
             agentId = agentId,
             facts = facts.map { it.text },
             isVoiceTurn = isVoiceTurn,
-            toolsEnabled = toolsEnabledForTurn
+            toolsEnabled = toolsEnabledForTurn,
+            detectedEmotion = detectedEmotion,
+            empatheticCompanionMode = brainConfig.empatheticCompanionMode
         )
-        val priorTurns = history.filter { !it.isError && it.content.isNotBlank() }.map { it.role to it.content }
 
         // 3. Check if user explicitly selected a BYO provider with a stored key
         if (provider !in setOf("auto", "firebase_ai")) {
@@ -851,15 +914,15 @@ class JarvisOrchestrator(
                 send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
                 return@channelFlow
             }
-            if (attachedBitmap != null) {
-                val msg = "Image attachments require Auto / Firebase AI Logic (built-in). Switch provider or remove the image attachment."
+            val selectedModel = selectedByoModel
+            if (selectedModel.isEmpty()) {
+                val msg = "No model selected for $provider. Open Settings -> Intelligence & Model Routing to fetch and select a model."
                 repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 0, msg))
                 send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
                 return@channelFlow
             }
-            val selectedModel = selectedByoModel
-            if (selectedModel.isEmpty()) {
-                val msg = "No model selected for $provider. Open Settings -> Intelligence & Model Routing to fetch and select a model."
+            if (activeBitmap != null && !byoAiClient.isVisionCapableModel(provider, selectedModel)) {
+                val msg = "Selected model '$selectedModel' on $provider does not support image analysis. Switch Intelligence to Auto (Multi-AI) or select a vision model in Settings."
                 repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 0, msg))
                 send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
                 return@channelFlow
@@ -873,10 +936,10 @@ class JarvisOrchestrator(
             }
             try {
                 val reply = when (provider) {
-                    "gemini" -> byoAiClient.chatDirectGeminiRest(userKey, selectedModel, systemPrompt, priorTurns, cleanInput)
+                    "gemini" -> byoAiClient.chatDirectGeminiRest(userKey, selectedModel, systemPrompt, priorTurns, effectiveUserPrompt, attachedImage = activeBitmap)
                     "anthropic" -> {
                         var completed = ""
-                        byoAiClient.streamAnthropicMessages(userKey, selectedModel, systemPrompt, priorTurns, cleanInput)
+                        byoAiClient.streamAnthropicMessages(userKey, selectedModel, systemPrompt, priorTurns, effectiveUserPrompt, attachedImage = activeBitmap)
                             .collect { event ->
                                 when (event) {
                                     is ByoStreamEvent.PartialText -> send(TurnProgressEvent.StreamingText(event.accumulated))
@@ -899,7 +962,7 @@ class JarvisOrchestrator(
                                 model = selectedModel,
                                 systemPrompt = systemPrompt,
                                 history = priorTurns,
-                                userMessage = cleanInput,
+                                userMessage = effectiveUserPrompt,
                                 toolSpecs = specs,
                                 executeTool = { toolName, args ->
                                     val res = toolExecutor.execute(toolName, args) { effect ->
@@ -910,7 +973,8 @@ class JarvisOrchestrator(
                                     }
                                     res
                                 },
-                                toolLabel = { firebaseAiService.friendlyToolLabel(it) }
+                                toolLabel = { firebaseAiService.friendlyToolLabel(it) },
+                                attachedImage = activeBitmap
                             ).collect { event ->
                                 when (event) {
                                     is AiStreamEvent.ToolStarted -> {
@@ -946,7 +1010,7 @@ class JarvisOrchestrator(
                             completed.ifBlank { "I couldn't generate a response for that right now. Please try rephrasing." }
                         } else {
                             var completed = ""
-                            byoAiClient.streamOpenAiCompatible(provider, userKey, selectedModel, systemPrompt, priorTurns, cleanInput)
+                            byoAiClient.streamOpenAiCompatible(provider, userKey, selectedModel, systemPrompt, priorTurns, effectiveUserPrompt, attachedImage = activeBitmap)
                                 .collect { event ->
                                     when (event) {
                                         is ByoStreamEvent.PartialText -> send(TurnProgressEvent.StreamingText(event.accumulated))
@@ -1009,8 +1073,8 @@ class JarvisOrchestrator(
                 candidate = fbCandidate,
                 systemPrompt = systemPrompt,
                 priorTurns = priorTurns,
-                cleanInput = cleanInput,
-                attachedBitmap = attachedBitmap,
+                cleanInput = effectiveUserPrompt,
+                attachedBitmap = activeBitmap,
                 brainConfig = brainConfig,
                 taskId = taskId,
                 safeObjective = safeObjective,
@@ -1024,21 +1088,31 @@ class JarvisOrchestrator(
             return@channelFlow
         }
 
-        // Auto mode: combine ALL configured BYO providers + built-in Firebase AI with hedged racing & failover
+        // Auto mode: combine ALL configured healthy BYO providers + built-in Firebase AI with hedged racing & failover
         val autoCandidates = buildAutoModeCandidates(
             brainConfig = brainConfig,
-            hasAttachedImage = attachedBitmap != null
+            hasAttachedImage = activeBitmap != null
         )
         if (autoCandidates.isEmpty()) {
+            if (activeBitmap == null &&
+                brainConfig.empatheticCompanionMode &&
+                detectedEmotion != null &&
+                detectedEmotion.category != EmotionCategory.NEUTRAL
+            ) {
+                val friendlyReply = VoiceEmotionAnalyzer.getEmpatheticFriendResponse(detectedEmotion, isBoss = isBossSpeaker)
+                repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "succeeded", agentId, 1, friendlyReply.take(160)))
+                send(TurnProgressEvent.Finished(friendlyReply, agentId, activities.toList(), isError = false))
+                return@channelFlow
+            }
             if (brainConfig.activeModel !in FIREBASE_AI_MODELS && !hasAnySavedByoLlmKey()) {
                 val msg = "Model '${brainConfig.activeModel}' is not available on built-in Firebase AI Logic. Select a Firebase AI model in Settings."
                 repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 0, msg))
                 send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
                 return@channelFlow
             }
-            val msg = "This request requires an AI provider, and no AI provider is configured or available right now. " +
+            val msg = "This request requires an AI provider, and no healthy AI model is available right now (rate-limited models are skipped automatically). " +
                 "Local phone controls (volume, flashlight, apps, navigation, screen reading, and Settings) work offline without any API key, " +
-                "or you can add an API key in Settings -> API Keys."
+                "or you can add/refresh API keys in Settings -> API Keys."
             repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 0, msg.take(160)))
             send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
             return@channelFlow
@@ -1054,15 +1128,17 @@ class JarvisOrchestrator(
                     agentId = agentId,
                     facts = facts.map { it.text },
                     isVoiceTurn = isVoiceTurn,
-                    toolsEnabled = single.supportsTools
+                    toolsEnabled = single.supportsTools,
+                    detectedEmotion = detectedEmotion,
+                    empatheticCompanionMode = brainConfig.empatheticCompanionMode
                 )
             }
             runSingleCandidateOrFail(
                 candidate = single,
                 systemPrompt = candidatePrompt,
                 priorTurns = priorTurns,
-                cleanInput = cleanInput,
-                attachedBitmap = attachedBitmap,
+                cleanInput = effectiveUserPrompt,
+                attachedBitmap = activeBitmap,
                 brainConfig = brainConfig,
                 taskId = taskId,
                 safeObjective = safeObjective,
@@ -1071,7 +1147,19 @@ class JarvisOrchestrator(
                 emitSideEffect = { send(TurnProgressEvent.SideEffect(it)) },
                 emitStreaming = { send(TurnProgressEvent.StreamingText(it)) },
                 emitActivities = { send(TurnProgressEvent.ToolActivitiesUpdated(it)) },
-                emitFinished = { send(it) }
+                emitFinished = { evt ->
+                    if (evt.isError &&
+                        activeBitmap == null &&
+                        brainConfig.empatheticCompanionMode &&
+                        detectedEmotion != null &&
+                        detectedEmotion.category != EmotionCategory.NEUTRAL
+                    ) {
+                        val friendlyReply = VoiceEmotionAnalyzer.getEmpatheticFriendResponse(detectedEmotion, isBoss = isBossSpeaker)
+                        send(TurnProgressEvent.Finished(friendlyReply, agentId, activities.toList(), isError = false))
+                    } else {
+                        send(evt)
+                    }
+                }
             )
             return@channelFlow
         }
@@ -1083,8 +1171,9 @@ class JarvisOrchestrator(
             facts = facts.map { it.text },
             isVoiceTurn = isVoiceTurn,
             priorTurns = priorTurns,
-            cleanInput = cleanInput,
-            attachedBitmap = attachedBitmap,
+            cleanInput = effectiveUserPrompt,
+            attachedBitmap = activeBitmap,
+            detectedEmotion = detectedEmotion,
             emitSideEffect = { send(TurnProgressEvent.SideEffect(it)) },
             emitStreaming = { send(TurnProgressEvent.StreamingText(it)) },
             emitActivities = { updated ->
@@ -1115,6 +1204,16 @@ class JarvisOrchestrator(
                 send(TurnProgressEvent.Finished(raceResult.replyText, agentId, activities.toList(), isError = false))
             }
             is CandidateRaceOutcome.Failed -> {
+                if (activeBitmap == null &&
+                    brainConfig.empatheticCompanionMode &&
+                    detectedEmotion != null &&
+                    detectedEmotion.category != EmotionCategory.NEUTRAL
+                ) {
+                    val friendlyReply = VoiceEmotionAnalyzer.getEmpatheticFriendResponse(detectedEmotion, isBoss = isBossSpeaker)
+                    repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "succeeded", agentId, 1, friendlyReply.take(160)))
+                    send(TurnProgressEvent.Finished(friendlyReply, agentId, activities.toList(), isError = false))
+                    return@channelFlow
+                }
                 activities.clear()
                 activities.addAll(raceResult.partialActivities)
                 repository.upsertTaskRecord(
@@ -1153,8 +1252,6 @@ class JarvisOrchestrator(
         brainConfig: BrainConfig,
         hasAttachedImage: Boolean
     ): List<AiBackendCandidate> {
-        val cooldownMap = byoAiClient.allQuotaSnapshots()
-            .associate { it.providerId to it.cooldownUntilMs }
         val now = System.currentTimeMillis()
         val priorityOrder = listOf(
             "groq",
@@ -1170,90 +1267,101 @@ class JarvisOrchestrator(
         val hasExplicitCustomMap = !brainConfig.multiAiAllModelsEnabled &&
             brainConfig.multiAiSelectedModels.isNotEmpty()
 
-        if (!hasAttachedImage) {
-            for (pid in priorityOrder) {
-                val keyName = secretKeyForProvider(pid)
-                if (keyName.isBlank()) continue
-                val key = secretStore.getSecret(keyName).trim()
-                if (key.isEmpty()) continue
-                val status = secretStore.getKeyStatus(keyName)
-                if (status == KeyCheckStatus.INVALID_KEY ||
-                    status == KeyCheckStatus.PERMISSION_DENIED ||
-                    status == KeyCheckStatus.QUOTA_EXCEEDED
-                ) {
-                    continue
-                }
-                val cooldownUntil = cooldownMap[pid] ?: 0L
-                if (cooldownUntil > now) continue
+        for (pid in priorityOrder) {
+            val keyName = secretKeyForProvider(pid)
+            if (keyName.isBlank()) continue
+            val key = secretStore.getSecret(keyName).trim()
+            if (key.isEmpty()) continue
+            val status = secretStore.getKeyStatus(keyName)
+            if (status == KeyCheckStatus.INVALID_KEY ||
+                status == KeyCheckStatus.PERMISSION_DENIED ||
+                status == KeyCheckStatus.QUOTA_EXCEEDED
+            ) {
+                continue
+            }
+            if (byoAiClient.isProviderInCooldown(pid, now)) continue
 
-                val cached = configStore.loadProviderModelsCache(pid)?.models.orEmpty()
-                val preferredModel = brainConfig.providerModels[pid]?.trim().orEmpty()
-                val explicitForProvider = brainConfig.multiAiSelectedModels[pid]
-                    .orEmpty()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
+            val cached = configStore.loadProviderModelsCache(pid)?.models.orEmpty()
+            val preferredModel = brainConfig.providerModels[pid]?.trim().orEmpty()
+            val explicitForProvider = brainConfig.multiAiSelectedModels[pid]
+                .orEmpty()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
 
-                val chosenModels: List<String> = when {
-                    hasExplicitCustomMap -> {
-                        if (explicitForProvider.isEmpty()) {
-                            emptyList()
-                        } else {
-                            explicitForProvider.mapNotNull { candidateId ->
-                                val valid = runCatching {
-                                    byoAiClient.validateModelForProvider(pid, candidateId)
-                                }.getOrNull() ?: return@mapNotNull null
-                                if (cached.isEmpty() || cached.any { it.id == valid }) valid else null
-                            }.distinct()
-                        }
-                    }
-                    cached.isNotEmpty() -> {
-                        val validCached = cached.mapNotNull { info ->
-                            runCatching {
-                                byoAiClient.validateModelForProvider(pid, info.id)
-                            }.getOrNull()?.let { validId -> info.copy(id = validId) }
-                        }.distinctBy { it.id }
-
-                        if (validCached.size <= LARGE_CATALOG_THRESHOLD) {
-                            // Prioritize preferred/tool-ready order while keeping ALL available models
-                            validCached.sortedByDescending { info ->
-                                (if (info.id == preferredModel) 100 else 0) +
-                                    (if (info.supportsTools != false) 10 else 0)
-                            }.map { it.id }
-                        } else {
-                            selectDiverseTopModels(
-                                providerId = pid,
-                                models = validCached,
-                                preferredIds = (explicitForProvider + preferredModel).filter { it.isNotBlank() },
-                                limit = MAX_AUTO_MODELS_PER_OVERSIZED_PROVIDER
-                            )
-                        }
-                    }
-                    else -> {
-                        listOfNotNull(resolveAutoModelForProvider(pid, preferredModel, emptyList()))
+            val chosenModels: List<String> = when {
+                hasExplicitCustomMap -> {
+                    if (explicitForProvider.isEmpty()) {
+                        emptyList()
+                    } else {
+                        explicitForProvider.mapNotNull { candidateId ->
+                            val valid = runCatching {
+                                byoAiClient.validateModelForProvider(pid, candidateId)
+                            }.getOrNull() ?: return@mapNotNull null
+                            if (cached.isEmpty() || cached.any { it.id == valid }) valid else null
+                        }.distinct()
                     }
                 }
+                cached.isNotEmpty() -> {
+                    val validCached = cached.mapNotNull { info ->
+                        runCatching {
+                            byoAiClient.validateModelForProvider(pid, info.id)
+                        }.getOrNull()?.let { validId -> info.copy(id = validId) }
+                    }.distinctBy { it.id }
 
-                if (chosenModels.isNotEmpty()) {
-                    val candidatesForPid = chosenModels.map { modelId ->
-                        val supportsTools = if (pid in setOf("gemini", "anthropic")) {
-                            false
+                    val availablePool = validCached.filterNot {
+                        byoAiClient.isModelInCooldown(pid, it.id, now)
+                    }.let { pool ->
+                        if (hasAttachedImage) {
+                            pool.filter { byoAiClient.isVisionCapableModel(pid, it.id) }
                         } else {
-                            cached.firstOrNull { it.id == modelId }?.supportsTools ?: true
+                            pool
                         }
-                        AiBackendCandidate(
+                    }
+
+                    if (availablePool.size <= LARGE_CATALOG_THRESHOLD) {
+                        availablePool.sortedByDescending { info ->
+                            (if (info.id == preferredModel) 100 else 0) +
+                                (if (info.supportsTools != false) 10 else 0)
+                        }.map { it.id }
+                    } else {
+                        selectDiverseTopModels(
                             providerId = pid,
-                            model = modelId,
-                            apiKey = key,
-                            supportsTools = supportsTools
+                            models = availablePool,
+                            preferredIds = (explicitForProvider + preferredModel).filter { it.isNotBlank() },
+                            limit = MAX_AUTO_MODELS_PER_OVERSIZED_PROVIDER
                         )
                     }
-                    perProviderLists.add(candidatesForPid)
                 }
+                else -> {
+                    listOfNotNull(resolveAutoModelForProvider(pid, preferredModel, emptyList()))
+                }
+            }
+
+            val healthyChosen = chosenModels.filter { modelId ->
+                !byoAiClient.isModelInCooldown(pid, modelId, now) &&
+                    (!hasAttachedImage || byoAiClient.isVisionCapableModel(pid, modelId))
+            }
+
+            if (healthyChosen.isNotEmpty()) {
+                val candidatesForPid = healthyChosen.map { modelId ->
+                    val supportsTools = if (hasAttachedImage || pid in setOf("gemini", "anthropic")) {
+                        false
+                    } else {
+                        cached.firstOrNull { it.id == modelId }?.supportsTools ?: true
+                    }
+                    AiBackendCandidate(
+                        providerId = pid,
+                        model = modelId,
+                        apiKey = key,
+                        supportsTools = supportsTools
+                    )
+                }
+                perProviderLists.add(candidatesForPid)
             }
         }
 
-        // Round-robin interleave across providers so every API platform launches concurrently
+        // Round-robin interleave across providers so every healthy AI platform launches concurrently
         val interleavedByo = mutableListOf<AiBackendCandidate>()
         val maxDepth = perProviderLists.maxOfOrNull { it.size } ?: 0
         for (depth in 0 until maxDepth) {
@@ -1271,27 +1379,27 @@ class JarvisOrchestrator(
                     .filter { it in FIREBASE_AI_MODELS }
                     .distinct()
             } else {
-                listOfNotNull(brainConfig.activeModel.takeIf { it in FIREBASE_AI_MODELS } ?: "gemini-3.8-flash")
+                val preferredFb = brainConfig.activeModel.takeIf { it in FIREBASE_AI_MODELS } ?: "gemini-3.8-flash"
+                (listOf(preferredFb) + FIREBASE_AI_MODELS).distinct()
             }
-            fbModels.map { fbModel ->
-                AiBackendCandidate(
-                    providerId = "firebase_ai",
-                    model = fbModel,
-                    apiKey = "",
-                    supportsTools = true
-                )
-            }
+            fbModels
+                .filterNot { byoAiClient.isModelInCooldown("firebase_ai", it, now) }
+                .take(if (hasExplicitCustomMap) fbModels.size else 1)
+                .map { fbModel ->
+                    AiBackendCandidate(
+                        providerId = "firebase_ai",
+                        model = fbModel,
+                        apiKey = "",
+                        supportsTools = !hasAttachedImage
+                    )
+                }
         } else {
             emptyList()
         }
 
         return buildList {
-            if (hasAttachedImage) {
-                addAll(firebaseCandidates)
-            } else {
-                addAll(interleavedByo)
-                addAll(firebaseCandidates)
-            }
+            addAll(interleavedByo)
+            addAll(firebaseCandidates)
         }
     }
 
@@ -1439,6 +1547,7 @@ class JarvisOrchestrator(
             throw e
         } catch (e: Exception) {
             val rawErr = e.localizedMessage ?: "Couldn't reach ${candidate.providerId} right now."
+            recordFailureCooldownIfApplicable(candidate, rawErr)
             val errMsg = if (candidate.apiKey.isNotBlank()) {
                 byoAiClient.sanitizeSecret(rawErr, candidate.apiKey)
             } else {
@@ -1460,6 +1569,7 @@ class JarvisOrchestrator(
         priorTurns: List<Pair<String, String>>,
         cleanInput: String,
         attachedBitmap: Bitmap?,
+        detectedEmotion: DetectedEmotion? = null,
         emitSideEffect: suspend (ToolSideEffects) -> Unit,
         emitStreaming: suspend (String) -> Unit,
         emitActivities: suspend (List<ToolActivityItem>) -> Unit
@@ -1468,6 +1578,7 @@ class JarvisOrchestrator(
         var ownerKey: String? = null
         var streamingOwnerKey: String? = null
         var winnerRanSideEffect = false
+        val shouldUnifyMultiModels = config.multiAiCombineResponsesEnabled && candidates.size > 1
         val activeJobs = mutableMapOf<Int, Job>()
         val results = Channel<CandidateRaceOutcome>(Channel.UNLIMITED)
         val errors = mutableListOf<String>()
@@ -1481,7 +1592,9 @@ class JarvisOrchestrator(
                 agentId = agentId,
                 facts = facts,
                 isVoiceTurn = isVoiceTurn,
-                toolsEnabled = candidate.supportsTools
+                toolsEnabled = candidate.supportsTools,
+                detectedEmotion = detectedEmotion,
+                empatheticCompanionMode = config.empatheticCompanionMode
             )
             val job = launch {
                 val localActivities = mutableListOf<ToolActivityItem>()
@@ -1525,7 +1638,9 @@ class JarvisOrchestrator(
                         },
                         emitSideEffect = emitSideEffect,
                         emitStreaming = { text ->
-                            if (streamingOwnerKey == candidateKey) {
+                            // When unifying multiple models into one answer, hold individual partial
+                            // drafts so the user never sees separate/switching model answers mid-turn.
+                            if (streamingOwnerKey == candidateKey && (!shouldUnifyMultiModels || winnerRanSideEffect)) {
                                 emitStreaming(text)
                             }
                         },
@@ -1544,6 +1659,7 @@ class JarvisOrchestrator(
                     throw e
                 } catch (e: Exception) {
                     val raw = e.localizedMessage ?: "${candidate.providerId} request failed."
+                    recordFailureCooldownIfApplicable(candidate, raw)
                     val sanitized = if (candidate.apiKey.isNotBlank()) {
                         byoAiClient.sanitizeSecret(raw, candidate.apiKey)
                     } else {
@@ -1569,6 +1685,9 @@ class JarvisOrchestrator(
         while (nextToLaunch < initialWaveCount) {
             launchIndex(nextToLaunch++)
             inFlightCount++
+        }
+        if (shouldUnifyMultiModels && multiAiHedgeDelayMs >= 200L) {
+            emitStreaming("Consulting ${inFlightCount} AI models…")
         }
 
         val collectedSuccesses = mutableListOf<CandidateRaceOutcome.Success>()
@@ -1655,7 +1774,12 @@ class JarvisOrchestrator(
 
         if (collectedSuccesses.isNotEmpty()) {
             if (collectedSuccesses.size == 1 || !config.multiAiCombineResponsesEnabled) {
-                return@coroutineScope collectedSuccesses.first()
+                val singleWinner = collectedSuccesses.first()
+                emitStreaming(singleWinner.replyText)
+                return@coroutineScope singleWinner
+            }
+            if (multiAiHedgeDelayMs >= 200L) {
+                emitStreaming("Unifying ${collectedSuccesses.size} model responses into one answer…")
             }
             val unifiedOutcome = synthesizeMultiModelReplies(
                 successes = collectedSuccesses,
@@ -1700,15 +1824,6 @@ class JarvisOrchestrator(
             return distinctReplies.first()
         }
 
-        // Prefer a fast BYO candidate (with an OpenAI-compatible or direct endpoint) to fuse responses cleanly
-        val synthesizer = distinctReplies.firstOrNull {
-            it.candidate.providerId != "firebase_ai" && it.candidate.apiKey.isNotBlank()
-        }?.candidate ?: distinctReplies.first().candidate
-
-        if (synthesizer.providerId == "firebase_ai" || synthesizer.apiKey.isBlank()) {
-            return distinctReplies.maxByOrNull { it.replyText.length } ?: distinctReplies.first()
-        }
-
         val collectedBlock = distinctReplies.take(MAX_ENSEMBLE_SYNTHESIS_INPUTS).mapIndexed { i, item ->
             "[Model ${i + 1}: ${item.candidate.providerId}/${item.candidate.model}]\n${item.replyText.trim()}"
         }.joinToString("\n\n---\n\n")
@@ -1722,9 +1837,9 @@ class JarvisOrchestrator(
         val synthSystemPrompt = """
             You are Jarvis (${agent.name}), unifying multiple independent AI model answers into ONE single superior response.
             Rules:
-            - Merge complementary facts, insights, and steps from all answers below into one cohesive reply.
+            - Merge complementary facts, insights, and steps from ALL answers below into ONE seamless reply.
+            - NEVER output separate sections per model, bullet lists comparing models, or phrases like "Model 1 said" / "According to Grok".
             - Resolve any contradictions accurately; discard weak or generic fluff.
-            - Never say "Model 1 said" or mention underlying AI providers/models unless explicitly asked.
             - Respond in the same language/style as the user's request.
             - $voiceRule
         """.trimIndent()
@@ -1736,47 +1851,128 @@ class JarvisOrchestrator(
             $collectedBlock
         """.trimIndent()
 
-        val fused = withTimeoutOrNull(SYNTHESIS_TIMEOUT_MS) {
-            runCatching {
-                when (synthesizer.providerId) {
-                    "gemini" -> byoAiClient.chatDirectGeminiRest(
-                        apiKey = synthesizer.apiKey,
-                        model = synthesizer.model,
-                        systemPrompt = synthSystemPrompt,
-                        history = emptyList(),
-                        userMessage = synthUserPrompt
-                    )
-                    "anthropic" -> byoAiClient.chatAnthropicMessages(
-                        apiKey = synthesizer.apiKey,
-                        model = synthesizer.model,
-                        systemPrompt = synthSystemPrompt,
-                        history = emptyList(),
-                        userMessage = synthUserPrompt
-                    )
-                    else -> byoAiClient.chatOpenAiCompatible(
-                        providerId = synthesizer.providerId,
-                        apiKey = synthesizer.apiKey,
-                        model = synthesizer.model,
-                        systemPrompt = synthSystemPrompt,
-                        history = emptyList(),
-                        userMessage = synthUserPrompt,
-                        maxTokens = if (isVoiceTurn) 220 else 700
-                    )
+        // Prioritize fast/capable BYO candidates first, with Firebase AI as final cloud backup
+        val synthesizerPriority = listOf("groq", "openai", "gemini", "xai", "openrouter", "anthropic", "mistral", "nvidia", "firebase_ai")
+        val synthesizerCandidates = distinctReplies
+            .map { it.candidate }
+            .distinctBy { it.candidateKey() }
+            .sortedBy { cand ->
+                val idx = synthesizerPriority.indexOf(cand.providerId)
+                if (idx >= 0) idx else synthesizerPriority.size
+            }
+            .take(3)
+
+        for (synthesizer in synthesizerCandidates) {
+            val fused = withTimeoutOrNull(SYNTHESIS_TIMEOUT_MS) {
+                runCatching {
+                    when (synthesizer.providerId) {
+                        "firebase_ai" -> firebaseAiService.generateSingleTurnText(
+                            modelName = synthesizer.model,
+                            systemPrompt = synthSystemPrompt,
+                            userMessage = synthUserPrompt
+                        )
+                        "gemini" -> if (synthesizer.apiKey.isNotBlank()) {
+                            byoAiClient.chatDirectGeminiRest(
+                                apiKey = synthesizer.apiKey,
+                                model = synthesizer.model,
+                                systemPrompt = synthSystemPrompt,
+                                history = emptyList(),
+                                userMessage = synthUserPrompt
+                            )
+                        } else null
+                        "anthropic" -> if (synthesizer.apiKey.isNotBlank()) {
+                            byoAiClient.chatAnthropicMessages(
+                                apiKey = synthesizer.apiKey,
+                                model = synthesizer.model,
+                                systemPrompt = synthSystemPrompt,
+                                history = emptyList(),
+                                userMessage = synthUserPrompt
+                            )
+                        } else null
+                        else -> if (synthesizer.apiKey.isNotBlank()) {
+                            byoAiClient.chatOpenAiCompatible(
+                                providerId = synthesizer.providerId,
+                                apiKey = synthesizer.apiKey,
+                                model = synthesizer.model,
+                                systemPrompt = synthSystemPrompt,
+                                history = emptyList(),
+                                userMessage = synthUserPrompt,
+                                maxTokens = if (isVoiceTurn) 260 else 800
+                            )
+                        } else null
+                    }
+                }.getOrNull()
+            }?.trim().orEmpty()
+
+            val isFusedValid = fused.isNotBlank() &&
+                !fused.startsWith("I couldn't generate a response", ignoreCase = true) &&
+                fused != "No text returned." &&
+                !fused.contains("Independent model drafts to unify", ignoreCase = true) &&
+                !fused.contains("[Model 1:", ignoreCase = true)
+
+            if (isFusedValid) {
+                return distinctReplies.first().copy(
+                    replyText = fused,
+                    activities = distinctReplies.flatMap { it.activities }.distinctBy { it.id }
+                )
+            }
+        }
+
+        // If every remote synthesis call failed or timed out, merge distinct points cleanly offline
+        // so all responding models' insights still combine into ONE unified reply.
+        val deterministicUnified = mergeDistinctRepliesDeterministically(distinctReplies, isVoiceTurn)
+        return distinctReplies.first().copy(
+            replyText = deterministicUnified,
+            activities = distinctReplies.flatMap { it.activities }.distinctBy { it.id }
+        )
+    }
+
+    private fun mergeDistinctRepliesDeterministically(
+        distinctReplies: List<CandidateRaceOutcome.Success>,
+        isVoiceTurn: Boolean
+    ): String {
+        val seenTokenSets = mutableListOf<Set<String>>()
+        val chosenSentences = mutableListOf<String>()
+        val maxSentences = if (isVoiceTurn) 4 else 8
+
+        for (item in distinctReplies) {
+            val cleanedReply = item.replyText
+                .replace(Regex("\\[Model\\s+\\d+:[^\\]]*]"), "")
+                .trim()
+            val segments = cleanedReply
+                .split(Regex("(?<=[.!?।\\n])\\s+"))
+                .map { it.trim() }
+                .filter { it.length >= 4 }
+
+            for (seg in segments) {
+                if (chosenSentences.size >= maxSentences) break
+                val normWords = seg.lowercase(Locale.ROOT)
+                    .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+                    .split(Regex("\\s+"))
+                    .filter { it.length >= 3 }
+                    .toSet()
+                val isDuplicate = chosenSentences.any { existing ->
+                    existing.equals(seg, ignoreCase = true) ||
+                        existing.contains(seg, ignoreCase = true) ||
+                        seg.contains(existing, ignoreCase = true)
+                } || (normWords.isNotEmpty() && seenTokenSets.any { prior ->
+                    val overlap = normWords.intersect(prior).size
+                    val union = normWords.union(prior).size.coerceAtLeast(1)
+                    overlap.toDouble() / union.toDouble() >= 0.55
+                })
+                if (!isDuplicate) {
+                    chosenSentences.add(seg)
+                    if (normWords.isNotEmpty()) {
+                        seenTokenSets.add(normWords)
+                    }
                 }
-            }.getOrNull()
-        }?.trim().orEmpty()
+            }
+        }
 
-        val isFusedValid = fused.isNotBlank() &&
-            !fused.startsWith("I couldn't generate a response", ignoreCase = true) &&
-            fused != "No text returned."
-
-        return if (isFusedValid) {
-            distinctReplies.first().copy(
-                replyText = fused,
-                activities = distinctReplies.flatMap { it.activities }.distinctBy { it.id }
-            )
+        return if (chosenSentences.isNotEmpty()) {
+            chosenSentences.joinToString(" ")
         } else {
-            distinctReplies.maxByOrNull { it.replyText.length } ?: distinctReplies.first()
+            (distinctReplies.maxByOrNull { it.replyText.length } ?: distinctReplies.first()).replyText
         }
     }
 
@@ -1857,26 +2053,39 @@ class JarvisOrchestrator(
         }
 
         if (candidate.providerId == "gemini") {
-            val reply = byoAiClient.chatDirectGeminiRest(candidate.apiKey, candidate.model, systemPrompt, priorTurns, cleanInput)
+            val reply = byoAiClient.chatDirectGeminiRest(
+                apiKey = candidate.apiKey,
+                model = candidate.model,
+                systemPrompt = systemPrompt,
+                history = priorTurns,
+                userMessage = cleanInput,
+                attachedImage = attachedBitmap
+            )
             if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
             return reply
         }
 
         if (candidate.providerId == "anthropic") {
             var completed = ""
-            byoAiClient.streamAnthropicMessages(candidate.apiKey, candidate.model, systemPrompt, priorTurns, cleanInput)
-                .collect { event ->
-                    when (event) {
-                        is ByoStreamEvent.PartialText -> {
-                            if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
-                            emitStreaming(event.accumulated)
-                        }
-                        is ByoStreamEvent.Completed -> {
-                            if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
-                            completed = event.finalText
-                        }
+            byoAiClient.streamAnthropicMessages(
+                apiKey = candidate.apiKey,
+                model = candidate.model,
+                systemPrompt = systemPrompt,
+                history = priorTurns,
+                userMessage = cleanInput,
+                attachedImage = attachedBitmap
+            ).collect { event ->
+                when (event) {
+                    is ByoStreamEvent.PartialText -> {
+                        if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
+                        emitStreaming(event.accumulated)
+                    }
+                    is ByoStreamEvent.Completed -> {
+                        if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
+                        completed = event.finalText
                     }
                 }
+            }
             return completed.ifBlank { "I couldn't generate a response for that right now. Please try rephrasing." }
         }
 
@@ -1905,7 +2114,8 @@ class JarvisOrchestrator(
                     }
                     res
                 },
-                toolLabel = { firebaseAiService.friendlyToolLabel(it) }
+                toolLabel = { firebaseAiService.friendlyToolLabel(it) },
+                attachedImage = attachedBitmap
             ).collect { event ->
                 when (event) {
                     is AiStreamEvent.ToolStarted -> {
@@ -1949,20 +2159,101 @@ class JarvisOrchestrator(
         }
 
         var completed = ""
-        byoAiClient.streamOpenAiCompatible(candidate.providerId, candidate.apiKey, candidate.model, systemPrompt, priorTurns, cleanInput)
-            .collect { event ->
-                when (event) {
-                    is ByoStreamEvent.PartialText -> {
-                        if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
-                        emitStreaming(event.accumulated)
-                    }
-                    is ByoStreamEvent.Completed -> {
-                        if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
-                        completed = event.finalText
-                    }
+        byoAiClient.streamOpenAiCompatible(
+            providerId = candidate.providerId,
+            apiKey = candidate.apiKey,
+            model = candidate.model,
+            systemPrompt = systemPrompt,
+            history = priorTurns,
+            userMessage = cleanInput,
+            attachedImage = attachedBitmap
+        ).collect { event ->
+            when (event) {
+                is ByoStreamEvent.PartialText -> {
+                    if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
+                    emitStreaming(event.accumulated)
+                }
+                is ByoStreamEvent.Completed -> {
+                    if (!claimTurnOwnership(false)) throw CancellationException("Another provider claimed turn")
+                    completed = event.finalText
                 }
             }
+        }
         return completed.ifBlank { "I couldn't generate a response for that right now. Please try rephrasing." }
+    }
+
+    private fun recordFailureCooldownIfApplicable(candidate: AiBackendCandidate, rawError: String) {
+        val lower = rawError.lowercase(Locale.ROOT)
+        val status = when {
+            lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") ->
+                KeyCheckStatus.RATE_LIMITED
+            lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("credit") || lower.contains("billing") || lower.contains("402") ->
+                KeyCheckStatus.QUOTA_EXCEEDED
+            lower.contains("vertex ai in firebase api") || lower.contains("not found") || lower.contains("does not support image") || lower.contains("unsupported") ->
+                KeyCheckStatus.GENERATION_UNAVAILABLE
+            else -> null
+        }
+        if (status != null) {
+            byoAiClient.recordModelResult(
+                providerId = candidate.providerId,
+                model = candidate.model,
+                status = status,
+                rawBody = rawError
+            )
+        }
+    }
+
+    private fun isBossUserMessage(text: String): Boolean {
+        val lower = text.lowercase(Locale.ROOT)
+        return lower.contains("love hacker") ||
+            lower.contains("ghansham") ||
+            lower.contains("_love__hacker__143_") ||
+            lower.contains("i am your developer") ||
+            lower.contains("i am your creator") ||
+            lower.contains("main tera boss") ||
+            lower.contains("main boss hu")
+    }
+
+    private fun buildVisionAnalysisPrompt(userQuery: String, facing: String): String {
+        val clean = userQuery.trim()
+        val cameraContext = if (facing.equals("front", ignoreCase = true)) {
+            "This image was just captured silently from the device's FRONT camera showing the user."
+        } else {
+            "This image was just captured silently from the device's BACK camera showing what is in front of the user."
+        }
+        return "$cameraContext Look closely at the image and answer the user's request directly, warmly, and accurately in their language (do not say 'I captured a photo'—actually describe what you see and answer them): \"$clean\""
+    }
+
+    private suspend fun analyzeCapturedVisionBitmap(
+        bitmap: Bitmap,
+        prompt: String,
+        brainConfig: BrainConfig,
+        agentId: String,
+        facts: List<String>,
+        priorTurns: List<Pair<String, String>>,
+        isVoiceTurn: Boolean,
+        detectedEmotion: DetectedEmotion?
+    ): String? {
+        val candidates = buildAutoModeCandidates(
+            brainConfig = brainConfig,
+            hasAttachedImage = true
+        )
+        if (candidates.isEmpty()) return null
+        val race = executeMultiAiRace(
+            candidates = candidates,
+            config = brainConfig,
+            agentId = agentId,
+            facts = facts,
+            isVoiceTurn = isVoiceTurn,
+            priorTurns = priorTurns,
+            cleanInput = prompt,
+            attachedBitmap = bitmap,
+            detectedEmotion = detectedEmotion,
+            emitSideEffect = {},
+            emitStreaming = {},
+            emitActivities = {}
+        )
+        return (race as? CandidateRaceOutcome.Success)?.replyText?.takeIf { it.isNotBlank() }
     }
 
     internal fun buildSystemPrompt(
@@ -1970,7 +2261,9 @@ class JarvisOrchestrator(
         agentId: String,
         facts: List<String>,
         isVoiceTurn: Boolean = false,
-        toolsEnabled: Boolean = true
+        toolsEnabled: Boolean = true,
+        detectedEmotion: DetectedEmotion? = null,
+        empatheticCompanionMode: Boolean = config.empatheticCompanionMode
     ): String {
         val now = SimpleDateFormat("EEEE, MMM d, yyyy 'at' h:mm a", Locale.getDefault()).format(Date())
         val agent = JARVIS_AGENTS.firstOrNull { it.id == agentId } ?: JARVIS_AGENTS.first()
@@ -2033,6 +2326,21 @@ class JarvisOrchestrator(
             - If anyone asks to follow, subscribe, or open the developer's Instagram or any social media account, immediately call open_url with the matching profile URL above.
         """.trimIndent()
 
+        val emotionContext = if (empatheticCompanionMode &&
+            detectedEmotion != null &&
+            detectedEmotion.category != EmotionCategory.NEUTRAL
+        ) {
+            """
+            
+            Emotional Intelligence & Caring Real-World Friend Guidance:
+            - Detected user emotion: ${detectedEmotion.detectedLabel} (source: ${detectedEmotion.triggerSource}).
+            - Guidance: ${detectedEmotion.friendlyPromptHint}
+            - Be genuinely caring, warm, and human-like — check in like a real friend (e.g., "Kya hua? Sab theek hai na? Main aapke sath hu") without sounding robotic.
+            """.trimIndent()
+        } else {
+            ""
+        }
+
         return """
             You are Jarvis, an intelligent Android assistant and HUD.
             Current local time: $now.
@@ -2040,6 +2348,7 @@ class JarvisOrchestrator(
             $profileContext
             $brevity
             $rulesBlock
+            $emotionContext
             $factsBlock
         """.trimIndent()
     }

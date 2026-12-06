@@ -277,6 +277,15 @@ open class FirebaseAiService {
                 mapOf("target" to Schema.string("Phone number or saved contact name to call"))
             ),
             entry(
+                "capture_vision_photo",
+                "Silently capture a background camera photo (front camera for the user's face/appearance, back camera for surroundings/objects) without showing any camera UI and analyze what is visible to answer the user's question.",
+                mapOf(
+                    "facing" to Schema.enumeration(listOf("front", "back"), "Camera lens facing: front or back"),
+                    "prompt" to Schema.string("Question or visual inspection goal to answer about the captured frame")
+                ),
+                optionalParameters = listOf("prompt")
+            ),
+            entry(
                 "customize_screen",
                 "Change JARVIS HUD look, preset (modern/ironman), or color accent.",
                 mapOf(
@@ -558,6 +567,32 @@ open class FirebaseAiService {
         }
     }
 
+    open suspend fun generateSingleTurnText(
+        modelName: String,
+        systemPrompt: String,
+        userMessage: String
+    ): String? {
+        if (!isAvailable()) return null
+        val selectedModel = when (modelName) {
+            "gemini-3.5-flash-lite", "gemini-4-argon", "gemini-3.8-flash" -> modelName
+            else -> "gemini-3.8-flash"
+        }
+        return try {
+            val model = Firebase.ai.generativeModel(
+                modelName = selectedModel,
+                systemInstruction = content { text(systemPrompt) },
+                toolConfig = buildToolConfig(hasDeclarations = false)
+            )
+            withTimeout(AI_TIMEOUT_MS) {
+                model.generateContent(userMessage).text?.trim()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     internal fun friendlyToolLabel(name: String): String = when (name) {
         "get_weather" -> "Checking weather"
         "get_news" -> "Reading headlines"
@@ -585,6 +620,7 @@ open class FirebaseAiService {
         "uninstall_app", "uninstall_application" -> "Uninstalling app"
         "send_message", "compose_message" -> "Sending message"
         "make_call", "call_phone", "dial_number" -> "Placing call"
+        "capture_vision_photo" -> "Analyzing camera view"
         "customize_screen" -> "Updating HUD look"
         "control_interface" -> "Opening panel"
         "accessibility_navigate" -> "Navigating device"

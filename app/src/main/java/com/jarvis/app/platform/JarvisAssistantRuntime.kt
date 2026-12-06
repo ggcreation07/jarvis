@@ -301,6 +301,23 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
     )? = null
 
     init {
+        voiceController.elevenLabsTtsCallback = { text, voiceId ->
+            val key = secretStore.getSecret(SecureSecretStore.KEY_ELEVENLABS).trim()
+            val status = secretStore.getKeyStatus(SecureSecretStore.KEY_ELEVENLABS)
+            if (key.isBlank() ||
+                status == KeyCheckStatus.INVALID_KEY ||
+                status == KeyCheckStatus.QUOTA_EXCEEDED
+            ) {
+                null
+            } else {
+                val activeClient = byoAiClientOverride ?: byoAiClient
+                activeClient.synthesizeElevenLabsSpeech(
+                    apiKey = key,
+                    voiceId = voiceId.ifBlank { "JBFqnCBsd6RMkjVDRZzb" },
+                    text = text
+                )
+            }
+        }
         runtimeScope.launch {
             val initialScreen = configStore.getScreenConfigOnce()
             _firstLaunchPermissionSetupNeeded.value = !initialScreen.permissionOnboardingCompleted
@@ -696,6 +713,7 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             )
         }
 
+        val acousticSnapshot = if (initiatedByVoice) voiceController.lastAcousticMetrics.value else null
         val turnFlow = turnExecutorOverride?.invoke(
             prompt,
             attached?.second,
@@ -707,7 +725,8 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             attachedBitmap = attached?.second,
             history = history,
             brainConfig = cfg,
-            isVoiceTurn = initiatedByVoice
+            isVoiceTurn = initiatedByVoice,
+            acousticMetrics = acousticSnapshot
         )
 
         try {
@@ -1764,6 +1783,11 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 }
             }
             _keyStatuses.value = map
+            val elStatus = map[SecureSecretStore.KEY_ELEVENLABS]
+            voiceController.hasElevenLabsKeyHint = elStatus != null &&
+                elStatus != KeyCheckStatus.EMPTY &&
+                elStatus != KeyCheckStatus.INVALID_KEY &&
+                elStatus != KeyCheckStatus.QUOTA_EXCEEDED
         }
     }
 
@@ -1775,9 +1799,13 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             if (trimmed.isEmpty()) {
                 secretStore.setKeyStatus(secretKeyName, KeyCheckStatus.EMPTY)
                 _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.EMPTY)
+                if (secretKeyName == SecureSecretStore.KEY_ELEVENLABS) {
+                    voiceController.hasElevenLabsKeyHint = false
+                }
+                _bannerMessage.value = "Removed ${providerDisplayLabel(providerId)} API key."
                 return@launch
             }
-            if (providerId.isNotBlank() && brainConfig.value.activeProvider != "auto") {
+            if (providerId in BYO_LLM_PROVIDER_IDS && brainConfig.value.activeProvider != "auto") {
                 selectProvider(providerId)
             }
             _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.CHECKING)
@@ -1785,6 +1813,20 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             val verdict = activeClient.verifyKey(providerId, trimmed)
             secretStore.setKeyStatus(secretKeyName, verdict)
             _keyStatuses.value = _keyStatuses.value + (secretKeyName to verdict)
+            if (secretKeyName == SecureSecretStore.KEY_ELEVENLABS) {
+                voiceController.hasElevenLabsKeyHint = verdict != KeyCheckStatus.INVALID_KEY &&
+                    verdict != KeyCheckStatus.QUOTA_EXCEEDED
+            }
+            val label = providerDisplayLabel(providerId)
+            _bannerMessage.value = when (verdict) {
+                KeyCheckStatus.WORKING -> "Saved & verified $label API key."
+                KeyCheckStatus.INVALID_KEY -> "Saved $label key, but provider rejected it (Invalid Key)."
+                KeyCheckStatus.QUOTA_EXCEEDED -> "Saved $label key (Quota Exceeded)."
+                KeyCheckStatus.RATE_LIMITED -> "Saved $label key (Rate limited right now)."
+                KeyCheckStatus.PERMISSION_DENIED -> "Saved $label key, but it lacks required permissions."
+                KeyCheckStatus.NETWORK_ERROR -> "Saved $label key (offline — verification pending)."
+                else -> "Saved $label API key."
+            }
             if (providerId in BYO_LLM_PROVIDER_IDS &&
                 (verdict == KeyCheckStatus.WORKING || verdict == KeyCheckStatus.GENERATION_UNAVAILABLE)
             ) {
@@ -1796,6 +1838,20 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             pendingKeyVerifications.remove(secretKeyName, job)
         }
         return job
+    }
+
+    private fun providerDisplayLabel(providerId: String): String = when (providerId) {
+        "groq" -> "Groq"
+        "gemini" -> "Google AI Studio"
+        "openrouter" -> "OpenRouter"
+        "nvidia" -> "NVIDIA NIM"
+        "mistral" -> "Mistral"
+        "openai" -> "OpenAI"
+        "anthropic" -> "Anthropic Claude"
+        "xai" -> "xAI Grok"
+        "elevenlabs" -> "ElevenLabs"
+        "tavily" -> "Tavily"
+        else -> providerId.replaceFirstChar { it.uppercaseChar() }
     }
 
     fun setGrantedFolder(uri: Uri) {
@@ -1946,8 +2002,12 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         deviceController.openSettingsScreen(Settings.ACTION_ACCESSIBILITY_SETTINGS)
     }
 
-    fun openDefaultAssistantSettings() {
-        deviceController.openDefaultAssistantSettings()
+    fun openDefaultAssistantSettings(hostContext: Context? = null): ActionOutcome {
+        return deviceController.openDefaultAssistantSettings(hostContext)
+    }
+
+    fun openManageDefaultAppsSettings(hostContext: Context? = null): ActionOutcome {
+        return deviceController.openManageDefaultAppsSettings(hostContext)
     }
 
     fun openDndPolicySettings() {

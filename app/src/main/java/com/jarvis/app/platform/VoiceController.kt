@@ -9,6 +9,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
@@ -45,7 +46,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.PI
@@ -247,6 +250,14 @@ class VoiceController(private val context: Context) {
 
     val voiceSelectionManager = VoiceSelectionManager()
     val languageDetectionManager = LanguageDetectionManager()
+
+    var elevenLabsTtsCallback: (suspend (text: String, voiceId: String) -> ByteArray?)? = null
+
+    @Volatile
+    var hasElevenLabsKeyHint: Boolean = false
+
+    private var elevenLabsPlaybackJob: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -904,7 +915,9 @@ class VoiceController(private val context: Context) {
                 if (session == null || session.terminated || _voiceState.value != VoiceControllerState.LISTENING) return@runOnMain
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 _audioLevel.value = normalized
-                sessionRmsSamples.add(normalized)
+                if (sessionRmsSamples.size < 2000) {
+                    sessionRmsSamples.add(normalized)
+                }
             }
         }
 
@@ -1093,6 +1106,7 @@ class VoiceController(private val context: Context) {
         }
         pendingSessionStart = false
         listenAttemptCountForTest += 1
+        sessionRmsSamples.clear()
         try {
             val recognizer = ensureRecognizer()
             val activeLangTag = languageDetectionManager.getActiveLanguage().ttsLocale.toLanguageTag()
@@ -1345,13 +1359,204 @@ class VoiceController(private val context: Context) {
             markProcessingFinished("speak_blank_text")
             return false
         }
+        val clean = normalizePronunciationForTts(sanitizeTextForSpeech(text))
+        if (clean.isBlank()) {
+            markProcessingFinished("speak_empty_chunks")
+            return false
+        }
+
+        val elevenCallback = elevenLabsTtsCallback
+        if (hasElevenLabsKeyHint && elevenCallback != null) {
+            return speakWithElevenLabsOrFallback(
+                cleanText = clean,
+                enableBargeIn = enableBargeIn,
+                detectedLanguage = detectedLanguage,
+                brainConfig = brainConfig,
+                onBargeInDetected = onBargeInDetected,
+                elevenCallback = elevenCallback
+            )
+        }
+
+        return speakWithAndroidTts(
+            clean = clean,
+            enableBargeIn = enableBargeIn,
+            detectedLanguage = detectedLanguage,
+            brainConfig = brainConfig,
+            onBargeInDetected = onBargeInDetected
+        )
+    }
+
+    private fun speakWithElevenLabsOrFallback(
+        cleanText: String,
+        enableBargeIn: Boolean,
+        detectedLanguage: UserLanguage?,
+        brainConfig: BrainConfig?,
+        onBargeInDetected: (() -> Unit)?,
+        elevenCallback: suspend (text: String, voiceId: String) -> ByteArray?
+    ): Boolean {
+        if (_voiceState.value == VoiceControllerState.LISTENING ||
+            pendingSessionStart ||
+            (activeSession != null && activeSession?.terminated == false)
+        ) {
+            cancelListeningInternal(reason = "preempt_for_elevenlabs_tts", enterStopped = false)
+        }
+        stopBargeInMonitor()
+        stopElevenLabsPlaybackOnly()
+        runCatching { tts?.stop() }
+
+        val utteranceId = "el_${UUID.randomUUID()}"
+        utteranceInterruptedOrStopped = false
+        activeUtteranceGroupPrefix = null
+        activeUtteranceId = utteranceId
+        lastStartedUtteranceId = utteranceId
+        pendingBargeInCallback = if (enableBargeIn) onBargeInDetected else null
+
+        transitionTo(VoiceControllerState.PROCESSING, "elevenlabs_synthesizing(utt=$utteranceId)")
+        val voiceId = brainConfig?.elevenLabsVoiceId.orEmpty()
+
+        elevenLabsPlaybackJob = scope.launch {
+            val audioBytes = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(12_000L) {
+                    runCatching { elevenCallback(cleanText.take(2500), voiceId) }.getOrNull()
+                }
+            }
+
+            if (utteranceInterruptedOrStopped || activeUtteranceId != utteranceId) {
+                return@launch
+            }
+
+            if (audioBytes == null || audioBytes.isEmpty()) {
+                activeUtteranceId = null
+                pendingBargeInCallback = null
+                speakWithAndroidTts(
+                    clean = cleanText,
+                    enableBargeIn = enableBargeIn,
+                    detectedLanguage = detectedLanguage,
+                    brainConfig = brainConfig,
+                    onBargeInDetected = onBargeInDetected
+                )
+                return@launch
+            }
+
+            val tempFile = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = File(context.cacheDir, "jarvis_eleven_tts.mp3")
+                    out.writeBytes(audioBytes)
+                    out
+                }.getOrNull()
+            }
+
+            if (utteranceInterruptedOrStopped || activeUtteranceId != utteranceId) {
+                return@launch
+            }
+
+            if (tempFile == null || !tempFile.exists()) {
+                activeUtteranceId = null
+                pendingBargeInCallback = null
+                speakWithAndroidTts(
+                    clean = cleanText,
+                    enableBargeIn = enableBargeIn,
+                    detectedLanguage = detectedLanguage,
+                    brainConfig = brainConfig,
+                    onBargeInDetected = onBargeInDetected
+                )
+                return@launch
+            }
+
+            val playerStarted = runCatching {
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    setDataSource(tempFile.absolutePath)
+                    setOnCompletionListener { mp ->
+                        runOnMain {
+                            runCatching { mp.release() }
+                            if (mediaPlayer === mp) mediaPlayer = null
+                            if (activeUtteranceId == utteranceId) {
+                                val wasInterrupted = utteranceInterruptedOrStopped
+                                activeUtteranceId = null
+                                pendingBargeInCallback = null
+                                finishSpeakingState(reason = "elevenlabs_onCompletion(utt=$utteranceId)")
+                                if (!wasInterrupted) {
+                                    _ttsNaturalCompletions.tryEmit(utteranceId)
+                                }
+                            }
+                        }
+                    }
+                    setOnErrorListener { mp, _, _ ->
+                        runOnMain {
+                            runCatching { mp.release() }
+                            if (mediaPlayer === mp) mediaPlayer = null
+                            if (activeUtteranceId == utteranceId && !utteranceInterruptedOrStopped) {
+                                activeUtteranceId = null
+                                pendingBargeInCallback = null
+                                speakWithAndroidTts(
+                                    clean = cleanText,
+                                    enableBargeIn = enableBargeIn,
+                                    detectedLanguage = detectedLanguage,
+                                    brainConfig = brainConfig,
+                                    onBargeInDetected = onBargeInDetected
+                                )
+                            } else {
+                                handleUtteranceError(utteranceId)
+                            }
+                        }
+                        true
+                    }
+                    prepare()
+                    requestTtsAudioFocus()
+                    start()
+                }
+                mediaPlayer = player
+                transitionTo(VoiceControllerState.SPEAKING, "elevenlabs_playing(utt=$utteranceId)")
+                startSpeakingMetering()
+                val bargeInCallback = pendingBargeInCallback
+                if (bargeInCallback != null) {
+                    startBargeInMonitor(utteranceId, bargeInCallback)
+                }
+                true
+            }.getOrDefault(false)
+
+            if (!playerStarted && activeUtteranceId == utteranceId && !utteranceInterruptedOrStopped) {
+                activeUtteranceId = null
+                pendingBargeInCallback = null
+                speakWithAndroidTts(
+                    clean = cleanText,
+                    enableBargeIn = enableBargeIn,
+                    detectedLanguage = detectedLanguage,
+                    brainConfig = brainConfig,
+                    onBargeInDetected = onBargeInDetected
+                )
+            }
+        }
+        return true
+    }
+
+    private fun stopElevenLabsPlaybackOnly() {
+        elevenLabsPlaybackJob?.cancel()
+        elevenLabsPlaybackJob = null
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+    }
+
+    private fun speakWithAndroidTts(
+        clean: String,
+        enableBargeIn: Boolean,
+        detectedLanguage: UserLanguage?,
+        brainConfig: BrainConfig?,
+        onBargeInDetected: (() -> Unit)?
+    ): Boolean {
         val ttsInstance = tts
         if (!ttsReady || ttsInstance == null) {
             _voiceError.value = "Text-to-speech is unavailable right now."
             markProcessingFinished("speak_tts_unavailable")
             return false
         }
-        val clean = normalizePronunciationForTts(sanitizeTextForSpeech(text))
         val chunks = splitTextForTtsChunks(clean)
         if (chunks.isEmpty()) {
             markProcessingFinished("speak_empty_chunks")
@@ -1432,6 +1637,7 @@ class VoiceController(private val context: Context) {
         activeUtteranceId = null
         activeUtteranceGroupPrefix = null
         pendingBargeInCallback = null
+        stopElevenLabsPlaybackOnly()
         stopBargeInMonitor()
         finishSpeakingState(reason = reason)
         if (_voiceState.value == VoiceControllerState.SPEAKING || (hadSpeech && targetState == VoiceControllerState.STOPPED)) {
@@ -1523,6 +1729,7 @@ class VoiceController(private val context: Context) {
         runOnMain {
             stopSession(reason = "release")
             destroyRecognizerSafely(cancelFirst = false, reason = "release")
+            stopElevenLabsPlaybackOnly()
             stopSpeakingMeteringOnly()
             abandonTtsAudioFocus()
             try {

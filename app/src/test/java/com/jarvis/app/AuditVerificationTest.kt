@@ -1,0 +1,654 @@
+package com.jarvis.app
+
+import android.Manifest
+import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.test.core.app.ApplicationProvider
+import com.jarvis.app.data.ai.ByoAiClient
+import com.jarvis.app.data.ai.DynamicModelInfo
+import com.jarvis.app.data.ai.FirebaseAiService
+import com.jarvis.app.data.ai.KeyCheckStatus
+import com.jarvis.app.data.ai.ProviderEndpoints
+import com.jarvis.app.data.local.ConfigStore
+import com.jarvis.app.data.local.JarvisDatabase
+import com.jarvis.app.data.local.JarvisRepository
+import com.jarvis.app.data.network.JarvisHttpTools
+import com.jarvis.app.data.security.SecureSecretStore
+import com.jarvis.app.domain.brain.DirectActionMatch
+import com.jarvis.app.domain.brain.DirectCommandMatcher
+import com.jarvis.app.domain.brain.EmotionCategory
+import com.jarvis.app.domain.brain.JarvisOrchestrator
+import com.jarvis.app.domain.brain.ToolExecutor
+import com.jarvis.app.domain.brain.TurnProgressEvent
+import com.jarvis.app.domain.brain.VoiceAcousticMetrics
+import com.jarvis.app.domain.brain.VoiceEmotionAnalyzer
+import com.jarvis.app.domain.model.BrainConfig
+import com.jarvis.app.domain.model.ScreenConfig
+import com.jarvis.app.platform.DeviceController
+import com.jarvis.app.platform.DeviceTelemetry
+import com.jarvis.app.platform.JarvisAssistantRuntime
+import com.jarvis.app.platform.RemotePcClient
+import com.jarvis.app.platform.TvControlClient
+import com.jarvis.app.ui.JarvisViewModel
+import com.jarvis.app.ui.sheets.PermissionOnboardingSheet
+import com.jarvis.app.ui.sheets.SettingsSheet
+import com.jarvis.app.ui.theme.JarvisTheme
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import java.net.InetSocketAddress
+import java.util.concurrent.CopyOnWriteArrayList
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class AuditVerificationTest {
+
+    private lateinit var server: HttpServer
+    private var port: Int = 0
+    private val calledModelIds = CopyOnWriteArrayList<String>()
+    private val capturedRequestBodies = CopyOnWriteArrayList<String>()
+    private var openRouterLimitedShouldFailWith429 = true
+    private var synthesisFailAll = false
+
+    @Before
+    fun setUp() {
+        calledModelIds.clear()
+        capturedRequestBodies.clear()
+        openRouterLimitedShouldFailWith429 = true
+        synthesisFailAll = false
+
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val bodyText = exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+            capturedRequestBodies.add(bodyText)
+            val json = runCatching { JSONObject(bodyText) }.getOrNull()
+            val model = json?.optString("model").orEmpty()
+            val messagesStr = json?.optJSONArray("messages")?.toString().orEmpty()
+            val xiKey = exchange.requestHeaders.getFirst("xi-api-key").orEmpty()
+
+            if (model.isNotBlank() && !messagesStr.contains("Independent model drafts to unify")) {
+                calledModelIds.add("$path::$model")
+            }
+
+            val (statusCode, contentType, replyBody) = when {
+                path == "/elevenlabs/user" -> when (xiKey) {
+                    "sk_full_dev_key" -> Triple(200, "application/json", """{"subscription":{"character_count":120,"character_limit":10000}}""")
+                    "sk_quota_exhausted" -> Triple(200, "application/json", """{"subscription":{"character_count":10000,"character_limit":10000}}""")
+                    "sk_scoped_voices", "sk_scoped_tts_only" -> Triple(
+                        401,
+                        "application/json",
+                        """{"detail":{"status":"missing_permissions","message":"The API key you used is missing the permission user_read to execute this operation."}}"""
+                    )
+                    else -> Triple(401, "application/json", """{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}""")
+                }
+                path == "/elevenlabs/voices" -> when (xiKey) {
+                    "sk_scoped_voices" -> Triple(200, "application/json", """{"voices":[{"voice_id":"JBFqnCBsd6RMkjVDRZzb","name":"George"}]}""")
+                    "sk_scoped_tts_only" -> Triple(
+                        401,
+                        "application/json",
+                        """{"detail":{"status":"missing_permissions","message":"The API key you used is missing the permission voices_read to execute this operation."}}"""
+                    )
+                    else -> Triple(401, "application/json", """{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}""")
+                }
+                path.startsWith("/elevenlabs/tts/") -> {
+                    if (xiKey.startsWith("sk_") && xiKey != "sk_bad") {
+                        Triple(200, "audio/mpeg", "ID3-MOCK-MP3")
+                    } else {
+                        Triple(401, "application/json", """{"detail":{"status":"invalid_api_key"}}""")
+                    }
+                }
+                messagesStr.contains("Independent model drafts to unify", ignoreCase = true) -> {
+                    if (synthesisFailAll) {
+                        Triple(500, "application/json", """{"error":{"message":"Synthesizer overloaded"}}""")
+                    } else {
+                        Triple(
+                            200,
+                            "application/json",
+                            """{"choices":[{"message":{"content":"Combined healthy multi-AI insight from active models."}}]}"""
+                        )
+                    }
+                }
+                path == "/openrouter/chat" && model == "openai/gpt-4o-limited" && openRouterLimitedShouldFailWith429 -> {
+                    Triple(
+                        429,
+                        "application/json",
+                        """{"error":{"message":"Rate limit exceeded for openai/gpt-4o-limited"}}"""
+                    )
+                }
+                path == "/openrouter/chat" || path == "/xai/v1/chat/completions" ||
+                    path == "/openai/v1/chat/completions" || path == "/groq/chat" -> {
+                    val replyText = when (model) {
+                        "openai/gpt-4o", "gpt-4o" -> "You look sharp and confident in the front camera frame, wearing casual attire with good lighting."
+                        "anthropic/claude-3.5-sonnet" -> "Healthy Claude reply from OpenRouter."
+                        "grok-3-mini" -> "Healthy Grok reply from xAI."
+                        else -> "Healthy reply from $model"
+                    }
+                    val sse = "data: ${
+                        JSONObject().put(
+                            "choices",
+                            JSONArray().put(
+                                JSONObject().put("delta", JSONObject().put("content", replyText))
+                            )
+                        )
+                    }\n\ndata: [DONE]\n"
+                    Triple(200, "text/event-stream", sse)
+                }
+                else -> Triple(404, "application/json", """{"error":{"message":"Unhandled $path"}}""")
+            }
+
+            val bytes = replyBody.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.set("Content-Type", contentType)
+            exchange.sendResponseHeaders(statusCode, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        port = server.address.port
+    }
+
+    @After
+    fun tearDown() {
+        server.stop(0)
+    }
+
+    private fun testEndpoints(): ProviderEndpoints = object : ProviderEndpoints {
+        override fun groqModelsUrl() = "http://127.0.0.1:$port/groq/models"
+        override fun groqChatUrl() = "http://127.0.0.1:$port/groq/chat"
+        override fun openRouterAuthUrl() = "http://127.0.0.1:$port/openrouter/auth/key"
+        override fun openRouterModelsUrl() = "http://127.0.0.1:$port/openrouter/models"
+        override fun openRouterChatUrl() = "http://127.0.0.1:$port/openrouter/chat"
+        override fun nvidiaModelsUrl() = "http://127.0.0.1:$port/nvidia/models"
+        override fun nvidiaChatUrl() = "http://127.0.0.1:$port/nvidia/chat"
+        override fun mistralModelsUrl() = "http://127.0.0.1:$port/mistral/models"
+        override fun mistralChatUrl() = "http://127.0.0.1:$port/mistral/chat"
+        override fun geminiModelsUrl() = "http://127.0.0.1:$port/gemini/models"
+        override fun geminiGenerateContentUrl(model: String) = "http://127.0.0.1:$port/gemini/generate/$model"
+        override fun openAiModelsUrl() = "http://127.0.0.1:$port/openai/v1/models"
+        override fun openAiChatUrl() = "http://127.0.0.1:$port/openai/v1/chat/completions"
+        override fun anthropicModelsUrl() = "http://127.0.0.1:$port/anthropic/v1/models"
+        override fun anthropicMessagesUrl() = "http://127.0.0.1:$port/anthropic/v1/messages"
+        override fun xaiModelsUrl() = "http://127.0.0.1:$port/xai/v1/models"
+        override fun xaiChatUrl() = "http://127.0.0.1:$port/xai/v1/chat/completions"
+        override fun elevenLabsUserUrl() = "http://127.0.0.1:$port/elevenlabs/user"
+        override fun elevenLabsVoicesUrl() = "http://127.0.0.1:$port/elevenlabs/voices"
+        override fun elevenLabsTtsUrl(voiceId: String) = "http://127.0.0.1:$port/elevenlabs/tts/$voiceId"
+        override fun tavilySearchUrl() = "http://127.0.0.1:$port/tavily/search"
+    }
+
+    private data class TestHarness(
+        val orchestrator: JarvisOrchestrator,
+        val secretStore: SecureSecretStore,
+        val configStore: ConfigStore,
+        val client: ByoAiClient,
+        val toolExecutor: ToolExecutor
+    )
+
+    private fun createTestHarness(
+        isFirebaseAvailable: () -> Boolean = { false }
+    ): TestHarness {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = JarvisDatabase.getInstance(app)
+        val repository = JarvisRepository(db.jarvisDao())
+        val configStore = ConfigStore(app)
+        val secretStore = SecureSecretStore(app)
+        val client = ByoAiClient(endpoints = testEndpoints())
+        val toolExecutor = ToolExecutor(
+            repository = repository,
+            configStore = configStore,
+            httpTools = JarvisHttpTools(),
+            telemetry = DeviceTelemetry(app),
+            deviceController = DeviceController(app),
+            firebaseAiService = FirebaseAiService(),
+            remotePcClient = RemotePcClient(app),
+            tvControlClient = TvControlClient()
+        )
+        val orchestrator = JarvisOrchestrator(
+            repository = repository,
+            configStore = configStore,
+            secretStore = secretStore,
+            firebaseAiService = FirebaseAiService(),
+            byoAiClient = client,
+            toolExecutor = toolExecutor,
+            isFirebaseAiAvailable = isFirebaseAvailable
+        )
+        return TestHarness(orchestrator, secretStore, configStore, client, toolExecutor)
+    }
+
+    @Test
+    fun `rate limited model on 429 is placed in cooldown and automatically skipped on subsequent turns`(): Unit = runBlocking {
+        val harness = createTestHarness()
+        val orchestrator = harness.orchestrator
+        val secretStore = harness.secretStore
+        val configStore = harness.configStore
+        val client = harness.client
+        client.clearCooldownsForTest()
+
+        secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "sk-or-cooldown-test")
+        secretStore.setSecret(SecureSecretStore.KEY_XAI, "xai-cooldown-test")
+        configStore.saveProviderModelsCache(
+            "openrouter",
+            listOf(
+                DynamicModelInfo(id = "openai/gpt-4o-limited", providerId = "openrouter", supportsTools = true),
+                DynamicModelInfo(id = "anthropic/claude-3.5-sonnet", providerId = "openrouter", supportsTools = true)
+            ),
+            System.currentTimeMillis()
+        )
+        configStore.saveProviderModelsCache(
+            "xai",
+            listOf(DynamicModelInfo(id = "grok-3-mini", providerId = "xai", supportsTools = true)),
+            System.currentTimeMillis()
+        )
+
+        orchestrator.ensembleFusionWaitMs = 900L
+
+        val config = BrainConfig(
+            activeProvider = "auto",
+            multiAiAllModelsEnabled = true,
+            multiAiCombineResponsesEnabled = true
+        )
+
+        // Turn 1: limited model hits 429, healthy models still succeed and fuse
+        val turn1Events = orchestrator.executeTurn(
+            rawUserInput = "Explain photosynthesis simply.",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = config
+        ).toList()
+
+        val turn1Finished = turn1Events.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse("Turn 1 should succeed despite one 429 model: ${turn1Finished.replyText}", turn1Finished.isError)
+        assertTrue(client.isModelInCooldown("openrouter", "openai/gpt-4o-limited"))
+        assertFalse(client.isModelInCooldown("openrouter", "anthropic/claude-3.5-sonnet"))
+        assertFalse(client.isProviderInCooldown("openrouter"))
+        assertTrue(calledModelIds.any { it.endsWith("::anthropic/claude-3.5-sonnet") })
+        assertTrue(calledModelIds.any { it.endsWith("::grok-3-mini") })
+
+        // Turn 2: rate-limited model must be skipped completely without making any HTTP request
+        calledModelIds.clear()
+        val turn2Events = orchestrator.executeTurn(
+            rawUserInput = "Summarize cellular respiration.",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = config
+        ).toList()
+
+        val turn2Finished = turn2Events.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(turn2Finished.isError)
+        assertFalse(
+            "Rate-limited model must be skipped on Turn 2: $calledModelIds",
+            calledModelIds.any { it.endsWith("::openai/gpt-4o-limited") }
+        )
+        assertTrue(calledModelIds.any { it.endsWith("::anthropic/claude-3.5-sonnet") })
+        assertTrue(calledModelIds.any { it.endsWith("::grok-3-mini") })
+
+        secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "")
+        secretStore.setSecret(SecureSecretStore.KEY_XAI, "")
+        client.clearCooldownsForTest()
+    }
+
+    @Test
+    fun `tightened direct command matcher avoids false positives and classifies location vs front back vision accurately`() {
+        assertNull(DirectCommandMatcher.match("give me some feedback on this"))
+        assertNull(DirectCommandMatcher.match("change my wallpaper background"))
+        assertNull(DirectCommandMatcher.match("did you check facebook notifications"))
+        val openFb = DirectCommandMatcher.match("open facebook") as? DirectActionMatch.ToolCall
+        assertNotEquals("capture_vision_photo", openFb?.toolName)
+
+        val navBack = DirectCommandMatcher.match("go back") as? DirectActionMatch.ToolCall
+        assertNotNull(navBack)
+        assertEquals("accessibility_navigate", navBack?.toolName)
+        assertEquals("back", navBack?.args?.get("action"))
+
+        val locationMatch = DirectCommandMatcher.match("meri current location kya hai") as? DirectActionMatch.ToolCall
+        assertNotNull(locationMatch)
+        assertEquals("get_current_location", locationMatch?.toolName)
+
+        val frontVision = DirectCommandMatcher.match("jarvis main kaisa dikh raha hu") as? DirectActionMatch.ToolCall
+        assertNotNull(frontVision)
+        assertEquals("capture_vision_photo", frontVision?.toolName)
+        assertEquals("front", frontVision?.args?.get("facing"))
+
+        val backVision = DirectCommandMatcher.match("samne kya rakha hai") as? DirectActionMatch.ToolCall
+        assertNotNull(backVision)
+        assertEquals("capture_vision_photo", backVision?.toolName)
+        assertEquals("back", backVision?.args?.get("facing"))
+    }
+
+    @Test
+    fun `background camera vision query captures bitmap silently and returns multimodal AI description`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+
+        val harness = createTestHarness()
+        val orchestrator = harness.orchestrator
+        val secretStore = harness.secretStore
+        val configStore = harness.configStore
+        secretStore.setSecret(SecureSecretStore.KEY_OPENAI, "sk-openai-vision-test")
+        configStore.saveProviderModelsCache(
+            "openai",
+            listOf(DynamicModelInfo(id = "gpt-4o", providerId = "openai", supportsTools = true)),
+            System.currentTimeMillis()
+        )
+
+        var capturedFacingFront: Boolean? = null
+        harness.toolExecutor.visionCaptureProvider = { facingFront ->
+            capturedFacingFront = facingFront
+            Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.CYAN)
+            }
+        }
+
+        val events = orchestrator.executeTurn(
+            rawUserInput = "jarvis main kaisa dikh raha hu",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = BrainConfig(
+                activeProvider = "auto",
+                multiAiAllModelsEnabled = true
+            )
+        ).toList()
+
+        val finished = events.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertEquals(true, capturedFacingFront)
+        assertFalse("Expected vision analysis to succeed: ${finished.replyText}", finished.isError)
+        assertTrue(
+            "Expected multimodal AI description instead of capture acknowledgement, got: ${finished.replyText}",
+            finished.replyText.contains("sharp and confident", ignoreCase = true)
+        )
+        assertTrue(
+            "Expected base64 JPEG image payload to be sent to multimodal endpoint",
+            capturedRequestBodies.any { it.replace("\\/", "/").contains("data:image/jpeg;base64,") }
+        )
+
+        secretStore.setSecret(SecureSecretStore.KEY_OPENAI, "")
+    }
+
+    @Test
+    fun `emotion analyzer detects voice acoustics and orchestrator injects guidance plus offline empathetic fallback`(): Unit = runBlocking {
+        val linguisticSad = VoiceEmotionAnalyzer.analyze("bohot udas hu sab kuch bekar lag raha hai")
+        assertEquals(EmotionCategory.SADNESS, linguisticSad.category)
+
+        val acousticSad = VoiceEmotionAnalyzer.analyze(
+            text = "bas aise hi",
+            acoustic = VoiceAcousticMetrics(
+                avgRms = 0.12f,
+                peakRms = 0.25f,
+                rmsVariance = 0.01f,
+                speechDurationMs = 2400L,
+                sampleCount = 12
+            )
+        )
+        assertEquals(EmotionCategory.SADNESS, acousticSad.category)
+        assertEquals("voice_acoustic", acousticSad.triggerSource)
+
+        val harness = createTestHarness(isFirebaseAvailable = { false })
+        val orchestrator = harness.orchestrator
+        val secretStore = harness.secretStore
+        val configStore = harness.configStore
+        listOf(
+            SecureSecretStore.KEY_GROQ,
+            SecureSecretStore.KEY_GEMINI,
+            SecureSecretStore.KEY_OPENROUTER,
+            SecureSecretStore.KEY_NVIDIA,
+            SecureSecretStore.KEY_MISTRAL,
+            SecureSecretStore.KEY_OPENAI,
+            SecureSecretStore.KEY_ANTHROPIC,
+            SecureSecretStore.KEY_XAI
+        ).forEach { secretStore.setSecret(it, "") }
+
+        // Offline empathetic fallback when no AI provider is configured
+        val offlineEvents = orchestrator.executeTurn(
+            rawUserInput = "bohot udas hu sab kuch bekar lag raha hai",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = BrainConfig(
+                activeProvider = "auto",
+                emotionDetectionEnabled = true,
+                empatheticCompanionMode = true
+            )
+        ).toList()
+        val offlineFinished = offlineEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(offlineFinished.isError)
+        assertTrue(
+            "Expected warm empathetic Hindi/Hinglish reply, got: ${offlineFinished.replyText}",
+            offlineFinished.replyText.contains("Kya hua", ignoreCase = true)
+        )
+
+        // Online prompt injection when AI model runs
+        secretStore.setSecret(SecureSecretStore.KEY_GROQ, "gsk-emotion-prompt")
+        configStore.saveProviderModelsCache(
+            "groq",
+            listOf(DynamicModelInfo(id = "llama-3.3-70b-versatile", providerId = "groq", supportsTools = true)),
+            System.currentTimeMillis()
+        )
+        capturedRequestBodies.clear()
+        val onlineEvents = orchestrator.executeTurn(
+            rawUserInput = "bohot tension me hu kya karu samajh nahi aa raha",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = BrainConfig(
+                activeProvider = "auto",
+                emotionDetectionEnabled = true,
+                empatheticCompanionMode = true
+            ),
+            isVoiceTurn = true,
+            acousticMetrics = VoiceAcousticMetrics(
+                avgRms = 0.65f,
+                peakRms = 0.94f,
+                rmsVariance = 0.16f,
+                speechDurationMs = 2200L,
+                sampleCount = 15
+            )
+        ).toList()
+        val onlineFinished = onlineEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(onlineFinished.isError)
+        assertTrue(
+            "Expected Emotional Intelligence guidance in AI system prompt",
+            capturedRequestBodies.any { it.contains("Emotional Intelligence & Caring Real-World Friend Guidance") }
+        )
+
+        secretStore.setSecret(SecureSecretStore.KEY_GROQ, "")
+    }
+
+    @Test
+    fun `default assistant settings launch opens phone settings cleanly for AssistantOverlayActivity`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val pm = app.packageManager
+
+        val assistActivities = pm.queryIntentActivities(
+            Intent(Intent.ACTION_ASSIST).setPackage(app.packageName),
+            PackageManager.MATCH_DEFAULT_ONLY
+        )
+        assertTrue(
+            "AssistantOverlayActivity must handle android.intent.action.ASSIST",
+            assistActivities.any { it.activityInfo?.name == AssistantOverlayActivity::class.java.name }
+        )
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val viewModel = JarvisViewModel(app)
+            val assistantOutcome = viewModel.openDefaultAssistantSettings(activity)
+            assertTrue("Expected Default Assistant settings launch to succeed", assistantOutcome.ok)
+            val launchedAssistantIntent = Shadows.shadowOf(activity).nextStartedActivity
+            assertNotNull("Expected an Activity intent to open Default Assistant settings", launchedAssistantIntent)
+            assertEquals(Settings.ACTION_VOICE_INPUT_SETTINGS, launchedAssistantIntent.action)
+            assertFalse(
+                "Must not start RoleManager request via non-forResult startActivity",
+                launchedAssistantIntent.action == "android.app.role.action.REQUEST_ROLE"
+            )
+
+            val defaultAppsOutcome = viewModel.openManageDefaultAppsSettings(activity)
+            assertTrue("Expected Manage Default Apps settings launch to succeed", defaultAppsOutcome.ok)
+            val launchedAppsIntent = Shadows.shadowOf(activity).nextStartedActivity
+            assertNotNull("Expected an Activity intent for Manage Default Apps settings", launchedAppsIntent)
+            assertEquals(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS, launchedAppsIntent.action)
+
+            activity.setContent {
+                JarvisTheme(screenConfig = ScreenConfig()) {
+                    SettingsSheet(viewModel = viewModel, onClose = {})
+                    PermissionOnboardingSheet(viewModel = viewModel, onClose = {})
+                }
+            }
+            ShadowLooper.runUiThreadTasks()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `elevenlabs free developer scoped and full keys verify save persist and preserve active llm provider`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val client = ByoAiClient(endpoints = testEndpoints())
+
+        assertEquals(KeyCheckStatus.WORKING, client.verifyKey("elevenlabs", "sk_full_dev_key"))
+        assertEquals(KeyCheckStatus.WORKING, client.verifyKey("elevenlabs", "sk_scoped_voices"))
+        assertEquals(KeyCheckStatus.WORKING, client.verifyKey("elevenlabs", "sk_scoped_tts_only"))
+        assertEquals(KeyCheckStatus.QUOTA_EXCEEDED, client.verifyKey("elevenlabs", "sk_quota_exhausted"))
+        assertEquals(KeyCheckStatus.INVALID_KEY, client.verifyKey("elevenlabs", "sk_bad"))
+
+        val synthBytes = client.synthesizeElevenLabsSpeech("sk_scoped_tts_only", "JBFqnCBsd6RMkjVDRZzb", "Hello Boss")
+        assertNotNull("Expected ElevenLabs speech synthesis bytes", synthBytes)
+        assertEquals("ID3-MOCK-MP3", synthBytes?.toString(Charsets.UTF_8))
+
+        fun pumpUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!predicate() && System.currentTimeMillis() < deadline) {
+                ShadowLooper.runUiThreadTasks()
+                Thread.sleep(15)
+            }
+            ShadowLooper.runUiThreadTasks()
+            assertTrue("Timed out waiting for runtime state condition", predicate())
+        }
+
+        val runtime = JarvisAssistantRuntime.getInstance(app)
+        runtime.byoAiClientOverride = client
+        runtime.selectProvider("groq")
+        pumpUntil { runtime.brainConfig.value.activeProvider == "groq" }
+
+        runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_ELEVENLABS, "elevenlabs", "  sk_scoped_tts_only  ")
+        pumpUntil {
+            runtime.keyStatuses.value[SecureSecretStore.KEY_ELEVENLABS] == KeyCheckStatus.WORKING &&
+                runtime.voiceController.hasElevenLabsKeyHint
+        }
+        runtime.refreshKeyStatuses()
+        pumpUntil {
+            runtime.keyStatuses.value[SecureSecretStore.KEY_ELEVENLABS] == KeyCheckStatus.WORKING
+        }
+
+        assertEquals("sk_scoped_tts_only", runtime.secretStore.getSecret(SecureSecretStore.KEY_ELEVENLABS))
+        assertEquals(true, runtime.secretStore.allConfiguredKeys()[SecureSecretStore.KEY_ELEVENLABS])
+        assertEquals(KeyCheckStatus.WORKING, runtime.keyStatuses.value[SecureSecretStore.KEY_ELEVENLABS])
+        assertEquals("groq", runtime.brainConfig.value.activeProvider)
+        assertTrue(runtime.voiceController.hasElevenLabsKeyHint)
+
+        // Clean up
+        runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_ELEVENLABS, "elevenlabs", "")
+        runtime.selectProvider("auto")
+        pumpUntil {
+            runtime.keyStatuses.value[SecureSecretStore.KEY_ELEVENLABS] == KeyCheckStatus.EMPTY &&
+                runtime.brainConfig.value.activeProvider == "auto"
+        }
+    }
+
+    @Test
+    fun `multi ai ensemble hides raw per-model streams and unifies all replies even when remote synthesis fails`(): Unit = runBlocking {
+        val harness = createTestHarness()
+        val orchestrator = harness.orchestrator
+        val secretStore = harness.secretStore
+        val configStore = harness.configStore
+
+        secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "sk-or-unify-test")
+        secretStore.setSecret(SecureSecretStore.KEY_XAI, "xai-unify-test")
+        configStore.saveProviderModelsCache(
+            "openrouter",
+            listOf(DynamicModelInfo(id = "anthropic/claude-3.5-sonnet", providerId = "openrouter", supportsTools = true)),
+            System.currentTimeMillis()
+        )
+        configStore.saveProviderModelsCache(
+            "xai",
+            listOf(DynamicModelInfo(id = "grok-3-mini", providerId = "xai", supportsTools = true)),
+            System.currentTimeMillis()
+        )
+
+        orchestrator.ensembleFusionWaitMs = 900L
+        synthesisFailAll = false
+
+        val cfg = BrainConfig(
+            activeProvider = "auto",
+            multiAiAllModelsEnabled = true,
+            multiAiCombineResponsesEnabled = true
+        )
+
+        // 1. Remote synthesis active: intermediate StreamingText must NEVER flash raw individual model drafts
+        val events = orchestrator.executeTurn(
+            rawUserInput = "Give me key facts about photosynthesis.",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = cfg
+        ).toList()
+
+        val streamingTexts = events.filterIsInstance<TurnProgressEvent.StreamingText>().map { it.text }
+        assertFalse(
+            "Raw individual Claude draft must not stream separately before unification: $streamingTexts",
+            streamingTexts.any { it == "Healthy Claude reply from OpenRouter." }
+        )
+        assertFalse(
+            "Raw individual Grok draft must not stream separately before unification: $streamingTexts",
+            streamingTexts.any { it == "Healthy Grok reply from xAI." }
+        )
+        val finished = events.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(finished.isError)
+        assertEquals("Combined healthy multi-AI insight from active models.", finished.replyText)
+
+        // 2. If all remote synthesizers error, deterministic merge combines all distinct model points into ONE reply
+        synthesisFailAll = true
+        val fallbackEvents = orchestrator.executeTurn(
+            rawUserInput = "Give me two perspectives on renewable power.",
+            attachedBitmap = null,
+            history = emptyList(),
+            brainConfig = cfg
+        ).toList()
+        val fallbackFinished = fallbackEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(fallbackFinished.isError)
+        assertTrue(
+            "Expected merged reply to contain Claude contribution: ${fallbackFinished.replyText}",
+            fallbackFinished.replyText.contains("Healthy Claude reply from OpenRouter.")
+        )
+        assertTrue(
+            "Expected merged reply to contain Grok contribution: ${fallbackFinished.replyText}",
+            fallbackFinished.replyText.contains("Healthy Grok reply from xAI.")
+        )
+        assertFalse(
+            "Merged reply must never expose internal [Model 1:] headers",
+            fallbackFinished.replyText.contains("[Model 1:")
+        )
+
+        secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "")
+        secretStore.setSecret(SecureSecretStore.KEY_XAI, "")
+    }
+}

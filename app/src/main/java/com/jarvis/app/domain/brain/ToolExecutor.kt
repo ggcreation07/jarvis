@@ -90,6 +90,25 @@ class ToolExecutor(
 ) {
     internal val localDeviceController: DeviceController get() = deviceController
 
+    internal var visionCaptureProvider: (suspend (facingFront: Boolean) -> Bitmap?)? = null
+    internal var visionImageAnalyzer: (suspend (bitmap: Bitmap, prompt: String, facing: String) -> String?)? = null
+
+    internal fun hasCameraPermission(): Boolean {
+        val overridePresent = visionCaptureProvider != null
+        if (overridePresent) return true
+        val ctx = appContext ?: return false
+        return androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.CAMERA
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    internal suspend fun captureVisionBitmap(facingFront: Boolean): Bitmap? {
+        visionCaptureProvider?.let { return it(facingFront) }
+        val ctx = appContext ?: return null
+        return com.jarvis.app.platform.BackgroundVisionCaptureEngine(ctx).captureBackgroundPhoto(facingFront)
+    }
+
     internal suspend fun logLocalActionAudit(toolName: String, summary: String, ok: Boolean) {
         repository.logAction(toolName, summary, ok)
     }
@@ -954,26 +973,43 @@ class ToolExecutor(
                 if (outcome.ok) ok(normalizedName, outcome.summary) else fail(normalizedName, outcome.summary)
             }
             "capture_vision_photo" -> {
-                val facing = strArg(args, "facing").lowercase(Locale.ROOT)
-                val facingFront = facing == "front" || facing.contains("selfie") || facing.contains("face")
-                val ctx = appContext
-                if (ctx == null) {
+                val rawFacing = strArg(args, "facing").lowercase(Locale.ROOT)
+                val facingFront = rawFacing == "front" || rawFacing.contains("selfie") || rawFacing.contains("face")
+                val facingLabel = if (facingFront) "front" else "back"
+                val queryPrompt = strArg(args, "prompt").ifBlank {
+                    if (facingFront) "Describe how the user looks through the front camera."
+                    else "Describe what is visible in front of the back camera."
+                }
+                if (visionCaptureProvider == null && appContext == null) {
                     fail("capture_vision_photo", "Application context is not available for background camera capture.")
+                } else if (!hasCameraPermission()) {
+                    fail("capture_vision_photo", "Camera permission is required so I can see through the $facingLabel camera in the background.")
                 } else {
-                    val visionEngine = com.jarvis.app.platform.BackgroundVisionCaptureEngine(ctx)
-                    val bitmap = visionEngine.captureBackgroundPhoto(facingFront)
+                    val bitmap = captureVisionBitmap(facingFront)
                     if (bitmap != null) {
+                        val analysis = runCatching {
+                            visionImageAnalyzer?.invoke(bitmap, queryPrompt, facingLabel)
+                        }.getOrNull()?.trim().orEmpty()
+                        val summaryText = if (analysis.isNotBlank()) {
+                            analysis
+                        } else {
+                            "Captured $facingLabel camera frame in the background, but no vision AI provider is currently available to analyze it."
+                        }
                         ToolCallExecutionResult(
                             toolName = "capture_vision_photo",
                             ok = true,
-                            summary = "Captured $facing camera photo successfully in the background.",
+                            summary = summaryText,
                             payload = buildJsonObject {
                                 put("status", "ok")
-                                put("facing", facing)
+                                put("facing", facingLabel)
+                                put("analyzed", analysis.isNotBlank())
+                                if (analysis.isNotBlank()) {
+                                    put("analysis", analysis)
+                                }
                             }
                         )
                     } else {
-                        fail("capture_vision_photo", "Could not capture $facing camera photo in the background. Check camera permission.")
+                        fail("capture_vision_photo", "Could not capture $facingLabel camera photo in the background. Check camera permission or close other apps using the camera.")
                     }
                 }
             }

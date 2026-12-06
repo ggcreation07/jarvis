@@ -95,6 +95,11 @@ fun SettingsSheet(
     val notificationConnected by viewModel.notificationListenerConnected.collectAsStateWithLifecycle()
     val notificationLastError by viewModel.notificationLastError.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetryState.collectAsStateWithLifecycle()
+    val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
+    val permissionRefreshTick by viewModel.permissionRefreshTick.collectAsStateWithLifecycle()
+    val hasDefaultAssistant = remember(permissionRefreshTick) {
+        isDefaultAssistantHeld(context)
+    }
 
     var search by remember { mutableStateOf("") }
     var modelSearch by remember(brain.activeProvider) { mutableStateOf("") }
@@ -155,6 +160,32 @@ fun SettingsSheet(
                         colors = hudTextFieldColors(),
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp).testTag("settings_search_input")
                     )
+                    if (!bannerMessage.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(hud.accent.copy(alpha = 0.14f))
+                                .border(1.dp, hud.accent.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = bannerMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = hud.textPrimary,
+                                modifier = Modifier.weight(1f).testTag("settings_banner_text")
+                            )
+                            IconButton(
+                                onClick = { viewModel.consumeBanner() },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss message", tint = hud.textSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
                 }
 
                 if (matches("Intelligence AI Model Provider Gemini Firebase OpenAI Anthropic Claude xAI Grok")) {
@@ -423,7 +454,7 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("API Keys Encrypted Keystore Groq OpenRouter NVIDIA Mistral OpenAI Anthropic Claude xAI Grok Tavily ElevenLabs")) {
+                if (matches("API Keys Encrypted Keystore Groq OpenRouter NVIDIA Mistral OpenAI Anthropic Claude xAI Grok Tavily ElevenLabs Developer Free Voice")) {
                     item {
                         SectionCard("Optional BYO API Keys (Keystore Encrypted)") {
                             val entries = listOf(
@@ -435,7 +466,7 @@ fun SettingsSheet(
                                 Triple(SecureSecretStore.KEY_OPENAI, "openai", "OpenAI API Key"),
                                 Triple(SecureSecretStore.KEY_ANTHROPIC, "anthropic", "Anthropic Claude API Key"),
                                 Triple(SecureSecretStore.KEY_XAI, "xai", "xAI Grok API Key"),
-                                Triple(SecureSecretStore.KEY_ELEVENLABS, "elevenlabs", "ElevenLabs Voice API Key"),
+                                Triple(SecureSecretStore.KEY_ELEVENLABS, "elevenlabs", "ElevenLabs API Key (Free / Developer / Voice)"),
                                 Triple(SecureSecretStore.KEY_TAVILY, "tavily", "Tavily Search API Key")
                             )
                             entries.forEach { (secretKey, providerId, label) ->
@@ -515,14 +546,26 @@ fun SettingsSheet(
                                 style = MaterialTheme.typography.titleSmall,
                                 color = hud.textPrimary
                             )
+                            Text(
+                                text = if (hasDefaultAssistant) {
+                                    "Status: Active Default Assistant (JARVIS)"
+                                } else {
+                                    "Status: Not set as Default Assistant yet — tap below and pick JARVIS"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (hasDefaultAssistant) hud.accent else hud.textSecondary
+                            )
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Button(
                                     onClick = {
-                                        viewModel.openDefaultAssistantSettings()
-                                        viewModel.showBanner("Opening Default Assistant settings... Select J.A.R.V.I.S")
+                                        val outcome = viewModel.openDefaultAssistantSettings(context)
+                                        viewModel.showBanner(
+                                            if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
+                                            else outcome.summary
+                                        )
                                     },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = hud.accent,
@@ -532,7 +575,26 @@ fun SettingsSheet(
                                         .heightIn(min = 48.dp)
                                         .testTag("open_default_assistant_button")
                                 ) {
-                                    Text("Set as Default Assistant")
+                                    Text(if (hasDefaultAssistant) "Default Assistant Active" else "Set as Default Assistant")
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val outcome = viewModel.openManageDefaultAppsSettings(context)
+                                        viewModel.showBanner(
+                                            if (outcome.ok) "Opening Phone Default Apps settings... Select JARVIS under Digital Assistant."
+                                            else outcome.summary
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("open_default_apps_settings_button")
+                                ) {
+                                    Text("Phone Default Apps")
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.openOverlay(OverlayType.PERMISSION_ONBOARDING) },
@@ -986,7 +1048,12 @@ private fun ApiKeyEntryRow(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
-                placeholder = { Text("Paste key or leave blank") },
+                placeholder = {
+                    Text(
+                        if (secretKey == SecureSecretStore.KEY_ELEVENLABS) "Paste ElevenLabs sk_... developer key"
+                        else "Paste key or leave blank"
+                    )
+                },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 colors = hudTextFieldColors(),
@@ -995,12 +1062,23 @@ private fun ApiKeyEntryRow(
                     .testTag("api_key_input_$secretKey")
             )
             Button(
-                onClick = { onSave(text) },
+                onClick = {
+                    val trimmed = text.trim()
+                    text = trimmed
+                    onSave(trimmed)
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("api_key_save_$secretKey")
             ) { Text("Save") }
+        }
+        if (secretKey == SecureSecretStore.KEY_ELEVENLABS) {
+            Text(
+                text = "Accepts free & scoped ElevenLabs developer keys (sk_...). Automatically plays natural speech with device TTS fallback.",
+                style = MaterialTheme.typography.labelSmall,
+                color = hud.textSecondary
+            )
         }
     }
 }

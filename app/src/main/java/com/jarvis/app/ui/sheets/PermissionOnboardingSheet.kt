@@ -1,6 +1,7 @@
 package com.jarvis.app.ui.sheets
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.Context
@@ -56,7 +57,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -248,10 +251,25 @@ fun PermissionOnboardingSheet(
         handlePermissionResults(mapOf(Manifest.permission.READ_CONTACTS to granted))
     }
 
+    var rolePromptLaunchedAtMs by remember { mutableLongStateOf(0L) }
     val assistantRoleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
+    ) { result ->
         viewModel.markPermissionsUpdated()
+        val granted = result.resultCode == Activity.RESULT_OK || isDefaultAssistantHeld(context)
+        if (granted) {
+            viewModel.showBanner("JARVIS is now set as your Default Assistant.")
+        } else {
+            val elapsed = System.currentTimeMillis() - rolePromptLaunchedAtMs
+            if (rolePromptLaunchedAtMs > 0L && elapsed < 800L) {
+                val outcome = viewModel.openDefaultAssistantSettings(context)
+                viewModel.showBanner(
+                    if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
+                    else outcome.summary
+                )
+            }
+        }
+        rolePromptLaunchedAtMs = 0L
     }
 
     // Automatically surface Android's native permission pop-ups on first app open.
@@ -524,28 +542,22 @@ fun PermissionOnboardingSheet(
                         testTagPrefix = "assistant_role",
                         onAction = {
                             var launchedRolePopup = false
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val roleManager = runCatching {
-                                    context.getSystemService(RoleManager::class.java)
-                                }.getOrNull()
-                                if (roleManager != null &&
-                                    runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)
-                                ) {
-                                    val intent = runCatching {
-                                        roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT)
-                                    }.getOrNull()
-                                    if (intent != null) {
-                                        launchedRolePopup = runCatching {
-                                            assistantRoleLauncher.launch(intent)
-                                            viewModel.showBanner("Select J.A.R.V.I.S as your default assistant")
-                                            true
-                                        }.getOrDefault(false)
-                                    }
-                                }
+                            val intent = viewModel.createAssistantRoleRequestIntent()
+                            if (intent != null) {
+                                launchedRolePopup = runCatching {
+                                    rolePromptLaunchedAtMs = System.currentTimeMillis()
+                                    assistantRoleLauncher.launch(intent)
+                                    viewModel.showBanner("Select JARVIS as your default assistant.")
+                                    true
+                                }.getOrDefault(false)
                             }
                             if (!launchedRolePopup) {
-                                viewModel.openDefaultAssistantSettings()
-                                viewModel.showBanner("Opening Default Assistant settings... Select J.A.R.V.I.S")
+                                rolePromptLaunchedAtMs = 0L
+                                val outcome = viewModel.openDefaultAssistantSettings(context)
+                                viewModel.showBanner(
+                                    if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
+                                    else outcome.summary
+                                )
                             }
                         },
                         actionLabel = "Set Default Assistant"

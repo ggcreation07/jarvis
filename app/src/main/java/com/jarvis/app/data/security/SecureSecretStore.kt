@@ -148,6 +148,7 @@ class SecureSecretStore(context: Context) : SecretStorage {
             KEY_OPENAI,
             KEY_ANTHROPIC,
             KEY_XAI,
+            KEY_ELEVENLABS,
             KEY_TAVILY
         ).associateWith { getSecret(it).isNotBlank() }
     }

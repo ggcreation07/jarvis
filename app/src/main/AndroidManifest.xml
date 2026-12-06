@@ -65,6 +65,12 @@
         <intent>
             <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
+        <intent>
+            <action android:name="android.settings.VOICE_INPUT_SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.MANAGE_DEFAULT_APPS_SETTINGS" />
+        </intent>
         <package android:name="com.whatsapp" />
         <package android:name="com.spotify.music" />
         <package android:name="com.google.android.apps.youtube.music" />

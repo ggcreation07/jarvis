@@ -1,5 +1,7 @@
 package com.jarvis.app.data.ai
 
+import android.graphics.Bitmap
+import android.util.Base64
 import androidx.compose.runtime.Immutable
 import com.google.firebase.ai.type.Schema
 import com.jarvis.app.domain.model.FIREBASE_AI_MODELS
@@ -7,12 +9,14 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import java.io.ByteArrayOutputStream
 import io.ktor.client.request.post
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.readBytes
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
@@ -136,6 +140,10 @@ interface ProviderEndpoints {
     fun anthropicMessagesUrl(): String = "https://api.anthropic.com/v1/messages"
     fun xaiModelsUrl(): String = "https://api.x.ai/v1/models"
     fun xaiChatUrl(): String = "https://api.x.ai/v1/chat/completions"
+    fun elevenLabsUserUrl(): String = "https://api.elevenlabs.io/v1/user"
+    fun elevenLabsVoicesUrl(): String = "https://api.elevenlabs.io/v1/voices"
+    fun elevenLabsTtsUrl(voiceId: String): String =
+        "https://api.elevenlabs.io/v1/text-to-speech/${voiceId.trim()}"
     fun tavilySearchUrl(): String
 }
 
@@ -160,6 +168,12 @@ object DefaultProviderEndpoints : ProviderEndpoints {
     override fun anthropicMessagesUrl() = "https://api.anthropic.com/v1/messages"
     override fun xaiModelsUrl() = "https://api.x.ai/v1/models"
     override fun xaiChatUrl() = "https://api.x.ai/v1/chat/completions"
+    override fun elevenLabsUserUrl() = "https://api.elevenlabs.io/v1/user"
+    override fun elevenLabsVoicesUrl() = "https://api.elevenlabs.io/v1/voices"
+    override fun elevenLabsTtsUrl(voiceId: String): String {
+        val clean = voiceId.trim().ifBlank { "JBFqnCBsd6RMkjVDRZzb" }
+        return "https://api.elevenlabs.io/v1/text-to-speech/$clean"
+    }
     override fun tavilySearchUrl() = "https://api.tavily.com/search"
 }
 
@@ -230,17 +244,204 @@ class ByoAiClient(
     }
 
     private val quotaUsage = ConcurrentHashMap<String, QuotaUsageSnapshot>()
+    private val modelCooldowns = ConcurrentHashMap<String, Long>()
+    private val providerCooldowns = ConcurrentHashMap<String, Long>()
+
+    private fun modelCooldownKey(providerId: String, model: String): String =
+        "${providerId.trim().lowercase()}:${model.trim().lowercase()}"
+
+    fun isModelInCooldown(
+        providerId: String,
+        model: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val pid = providerId.trim().lowercase()
+        val providerUntil = providerCooldowns[pid] ?: 0L
+        if (providerUntil > nowMs) return true
+        val modelUntil = modelCooldowns[modelCooldownKey(pid, model)] ?: 0L
+        if (modelUntil > nowMs) return true
+        return false
+    }
+
+    fun isProviderInCooldown(
+        providerId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val pid = providerId.trim().lowercase()
+        return (providerCooldowns[pid] ?: 0L) > nowMs
+    }
+
+    fun clearCooldownsForTest() {
+        modelCooldowns.clear()
+        providerCooldowns.clear()
+        quotaUsage.clear()
+    }
+
+    fun recordModelResult(
+        providerId: String,
+        model: String,
+        status: KeyCheckStatus?,
+        statusCode: Int = 0,
+        rawBody: String = "",
+        retryAfterMs: Long = 0L
+    ) {
+        val pid = providerId.trim().lowercase()
+        val mKey = modelCooldownKey(pid, model)
+        val now = System.currentTimeMillis()
+        val lowerBody = rawBody.lowercase()
+        val current = quotaUsage[pid] ?: QuotaUsageSnapshot(pid, 0, "Ready")
+
+        when (status) {
+            null -> {
+                modelCooldowns.remove(mKey)
+                providerCooldowns.remove(pid)
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = "OK ($model)",
+                    cooldownUntilMs = 0L
+                )
+            }
+            KeyCheckStatus.RATE_LIMITED -> {
+                val until = now + maxOf(retryAfterMs, 180_000L)
+                modelCooldowns[mKey] = until
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = "429 Rate Limit ($model)",
+                    cooldownUntilMs = maxOf(current.cooldownUntilMs, providerCooldowns[pid] ?: 0L)
+                )
+            }
+            KeyCheckStatus.QUOTA_EXCEEDED -> {
+                val accountExhausted = statusCode == 402 ||
+                    lowerBody.contains("credit balance") ||
+                    lowerBody.contains("insufficient_quota") ||
+                    lowerBody.contains("exceeded your current quota") ||
+                    lowerBody.contains("billing") ||
+                    lowerBody.contains("credits")
+                val until = now + 15 * 60_000L
+                modelCooldowns[mKey] = until
+                if (accountExhausted) {
+                    providerCooldowns[pid] = until
+                }
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = "Quota Exhausted ($model)",
+                    cooldownUntilMs = if (accountExhausted) until else current.cooldownUntilMs
+                )
+            }
+            KeyCheckStatus.INVALID_KEY,
+            KeyCheckStatus.PERMISSION_DENIED -> {
+                val until = now + 15 * 60_000L
+                providerCooldowns[pid] = until
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = "${status.name} (HTTP $statusCode)",
+                    cooldownUntilMs = until
+                )
+            }
+            KeyCheckStatus.GENERATION_UNAVAILABLE -> {
+                val until = now + 5 * 60_000L
+                modelCooldowns[mKey] = until
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = "Model Unavailable ($model)",
+                    cooldownUntilMs = current.cooldownUntilMs
+                )
+            }
+            else -> {
+                quotaUsage[pid] = current.copy(
+                    requestsToday = current.requestsToday + 1,
+                    lastStatus = if (statusCode > 0) "HTTP $statusCode ($model)" else status.name
+                )
+            }
+        }
+    }
+
+    private fun parseRetryAfterMs(resp: HttpResponse): Long {
+        val raw = resp.headers["Retry-After"]?.trim() ?: return 0L
+        val seconds = raw.toLongOrNull() ?: return 0L
+        return (seconds * 1000L).coerceIn(5_000L, 15 * 60_000L)
+    }
 
     fun recordUsage(providerId: String, status: String, isRateLimited: Boolean = false) {
         val current = quotaUsage[providerId] ?: QuotaUsageSnapshot(providerId, 0, "Ready")
         quotaUsage[providerId] = current.copy(
             requestsToday = current.requestsToday + 1,
             lastStatus = status,
-            cooldownUntilMs = if (isRateLimited) System.currentTimeMillis() + 60_000L else 0L
+            cooldownUntilMs = if (isRateLimited) System.currentTimeMillis() + 60_000L else current.cooldownUntilMs
         )
     }
 
     fun allQuotaSnapshots(): List<QuotaUsageSnapshot> = quotaUsage.values.toList()
+
+    fun isVisionCapableModel(providerId: String, modelId: String): Boolean {
+        val pid = providerId.trim().lowercase()
+        val lower = modelId.trim().lowercase()
+        return when (pid) {
+            "firebase_ai" -> true
+            "gemini" -> lower.contains("gemini") || lower.contains("gemma-3")
+            "anthropic" -> lower.contains("claude")
+            "openai" -> lower.contains("gpt-4o") ||
+                lower.contains("gpt-4.1") ||
+                lower.contains("gpt-4.5") ||
+                lower.contains("gpt-5") ||
+                lower.startsWith("o1") ||
+                lower.startsWith("o3") ||
+                lower.startsWith("o4") ||
+                lower.contains("vision")
+            "xai" -> lower.contains("vision") ||
+                lower.contains("grok-2-v") ||
+                lower.contains("grok-3") ||
+                lower.contains("grok-4")
+            "groq" -> lower.contains("vision") ||
+                lower.contains("llama-4") ||
+                lower.contains("scout") ||
+                lower.contains("maverick")
+            "mistral" -> lower.contains("pixtral") ||
+                lower.contains("mistral-small-25") ||
+                lower.contains("mistral-medium") ||
+                lower.contains("vision")
+            "openrouter" -> lower.contains("vision") ||
+                lower.contains("-vl") ||
+                lower.contains("vl-") ||
+                lower.contains("gemini") ||
+                lower.contains("claude") ||
+                lower.contains("gpt-4o") ||
+                lower.contains("gpt-4.1") ||
+                lower.contains("gpt-5") ||
+                lower.contains("pixtral") ||
+                lower.contains("llama-4") ||
+                lower.contains("grok-3") ||
+                lower.contains("grok-4") ||
+                lower.contains("grok-2-vision")
+            "nvidia" -> lower.contains("vision") ||
+                lower.contains("-vl") ||
+                lower.contains("neva") ||
+                lower.contains("vila") ||
+                lower.contains("llama-3.2") ||
+                lower.contains("llama-4")
+            else -> false
+        }
+    }
+
+    internal fun encodeBitmapToBase64Jpeg(bitmap: Bitmap, maxEdge: Int = 1024, quality: Int = 82): String {
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
+        val longest = maxOf(w, h)
+        val scaled = if (longest > maxEdge) {
+            val scale = maxEdge.toFloat() / longest.toFloat()
+            val nw = (w * scale).toInt().coerceAtLeast(1)
+            val nh = (h * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bitmap, nw, nh, true)
+        } else {
+            bitmap
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (scaled !== bitmap) {
+            runCatching { scaled.recycle() }
+        }
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
 
     suspend fun fetchModels(providerId: String, apiKey: String): FetchModelsResult = withContext(Dispatchers.IO) {
         val clean = apiKey.trim()
@@ -570,6 +771,7 @@ class ByoAiClient(
                     chatUrl = endpoints.xaiChatUrl(),
                     fallbackProbeModel = "grok-3-mini"
                 )
+                "elevenlabs" -> verifyElevenLabs(clean)
                 "tavily" -> verifyTavily(clean)
                 else -> KeyCheckStatus.NOT_VERIFIED
             }
@@ -774,6 +976,97 @@ class ByoAiClient(
             setBody(JSONObject().put("api_key", apiKey).put("query", "ping").put("max_results", 1).toString())
         }
         return classifyResponse(resp, isGenerationProbe = false)
+    }
+
+    private suspend fun verifyElevenLabs(apiKey: String): KeyCheckStatus {
+        // ElevenLabs supports both full account keys and scoped free/developer API keys (sk_...).
+        val userResp = client.get(endpoints.elevenLabsUserUrl()) {
+            header("xi-api-key", apiKey)
+        }
+        if (userResp.status.isSuccess()) {
+            val body = runCatching { userResp.bodyAsText() }.getOrDefault("")
+            val sub = runCatching { JSONObject(body).optJSONObject("subscription") }.getOrNull()
+            if (sub != null) {
+                val limit = sub.optLong("character_limit", -1L)
+                val used = sub.optLong("character_count", 0L)
+                if (limit > 0L && used >= limit) {
+                    return KeyCheckStatus.QUOTA_EXCEEDED
+                }
+            }
+            return KeyCheckStatus.WORKING
+        }
+
+        val userCode = userResp.status.value
+        val userBody = runCatching { userResp.bodyAsText() }.getOrDefault("")
+        val userLower = userBody.lowercase()
+
+        if (userCode == 429) return KeyCheckStatus.RATE_LIMITED
+        if (userCode == 402 || userLower.contains("quota_exceeded") || userLower.contains("character_limit")) {
+            return KeyCheckStatus.QUOTA_EXCEEDED
+        }
+
+        // Scoped developer keys without user_read return 401/403 with "missing_permissions" — still valid!
+        val userMissingPerms = userCode in setOf(401, 403) &&
+            (userLower.contains("missing_permissions") || userLower.contains("missing the permission"))
+        if (!userMissingPerms) {
+            return classifyStatusCodeAndBody(userCode, userBody, isGenerationProbe = false)
+        }
+
+        val voicesResp = client.get(endpoints.elevenLabsVoicesUrl()) {
+            header("xi-api-key", apiKey)
+        }
+        if (voicesResp.status.isSuccess()) {
+            return KeyCheckStatus.WORKING
+        }
+        val voicesCode = voicesResp.status.value
+        val voicesBody = runCatching { voicesResp.bodyAsText() }.getOrDefault("")
+        val voicesLower = voicesBody.lowercase()
+        if (voicesCode == 429) return KeyCheckStatus.RATE_LIMITED
+        if (voicesCode == 402 || voicesLower.contains("quota_exceeded") || voicesLower.contains("character_limit")) {
+            return KeyCheckStatus.QUOTA_EXCEEDED
+        }
+        if (voicesCode in setOf(401, 403) &&
+            (voicesLower.contains("missing_permissions") || voicesLower.contains("missing the permission")) &&
+            !voicesLower.contains("invalid_api_key")
+        ) {
+            // Key was authenticated by ElevenLabs and is scoped strictly (e.g. text_to_speech only)
+            return KeyCheckStatus.WORKING
+        }
+        return classifyStatusCodeAndBody(voicesCode, voicesBody, isGenerationProbe = false)
+    }
+
+    suspend fun synthesizeElevenLabsSpeech(
+        apiKey: String,
+        voiceId: String,
+        text: String
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val cleanText = text.trim().take(2500)
+        if (cleanKey.isEmpty() || cleanText.isEmpty()) return@withContext null
+        val targetVoice = voiceId.trim().ifBlank { "JBFqnCBsd6RMkjVDRZzb" }
+        try {
+            val resp = client.post(endpoints.elevenLabsTtsUrl(targetVoice)) {
+                header("xi-api-key", cleanKey)
+                header("Accept", "audio/mpeg")
+                contentType(ContentType.Application.Json)
+                setBody(
+                    JSONObject()
+                        .put("text", cleanText)
+                        .put("model_id", "eleven_multilingual_v2")
+                        .toString()
+                )
+            }
+            if (resp.status.isSuccess()) {
+                val bytes = resp.readBytes()
+                if (bytes.isNotEmpty()) bytes else null
+            } else {
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun classifyResponse(resp: HttpResponse, isGenerationProbe: Boolean): KeyCheckStatus {
@@ -1044,7 +1337,8 @@ class ByoAiClient(
         maxTokens: Int? = null,
         tools: JSONArray? = null,
         toolChoice: String? = null,
-        extraMessages: List<JSONObject> = emptyList()
+        extraMessages: List<JSONObject> = emptyList(),
+        attachedImage: Bitmap? = null
     ): JSONObject {
         val messagesArr = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
@@ -1059,7 +1353,23 @@ class ByoAiClient(
                     )
                 }
             }
-            put(JSONObject().put("role", "user").put("content", userMessage))
+            val userContent: Any = if (attachedImage != null) {
+                val base64Jpeg = encodeBitmapToBase64Jpeg(attachedImage)
+                JSONArray().apply {
+                    put(JSONObject().put("type", "text").put("text", userMessage))
+                    put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put(
+                                "image_url",
+                                JSONObject().put("url", "data:image/jpeg;base64,$base64Jpeg")
+                            )
+                    )
+                }
+            } else {
+                userMessage
+            }
+            put(JSONObject().put("role", "user").put("content", userContent))
             extraMessages.forEach { put(it) }
         }
         return JSONObject().apply {
@@ -1182,7 +1492,8 @@ class ByoAiClient(
         systemPrompt: String,
         history: List<Pair<String, String>>,
         userMessage: String,
-        maxTokens: Int? = null
+        maxTokens: Int? = null,
+        attachedImage: Bitmap? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider(providerId, model)
@@ -1196,7 +1507,8 @@ class ByoAiClient(
                 history = history,
                 userMessage = userMessage,
                 stream = false,
-                maxTokens = maxTokens
+                maxTokens = maxTokens,
+                attachedImage = attachedImage
             )
             client.post(endpoint) {
                 header("Authorization", "Bearer $cleanKey")
@@ -1206,7 +1518,7 @@ class ByoAiClient(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            recordUsage(providerId, "Network error")
+            recordModelResult(providerId, validatedModel, KeyCheckStatus.NETWORK_ERROR)
             throw IllegalStateException("Network error while contacting $providerId.")
         }
 
@@ -1222,11 +1534,18 @@ class ByoAiClient(
         }
         if (!resp.status.isSuccess()) {
             val (status, message) = buildChatHttpErrorMessage(providerId, resp.status.value, rawBody, cleanKey)
-            recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+            recordModelResult(
+                providerId = providerId,
+                model = validatedModel,
+                status = status,
+                statusCode = resp.status.value,
+                rawBody = rawBody,
+                retryAfterMs = parseRetryAfterMs(resp)
+            )
             throw IllegalStateException(message)
         }
         val text = extractOpenAiChoiceText(rawBody)
-        recordUsage(providerId, "OK")
+        recordModelResult(providerId, validatedModel, null)
         text.ifBlank { "No text returned." }
     }
 
@@ -1237,7 +1556,8 @@ class ByoAiClient(
         systemPrompt: String,
         history: List<Pair<String, String>>,
         userMessage: String,
-        maxTokens: Int? = null
+        maxTokens: Int? = null,
+        attachedImage: Bitmap? = null
     ): Flow<ByoStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider(providerId, model)
@@ -1254,7 +1574,8 @@ class ByoAiClient(
                 history = history,
                 userMessage = userMessage,
                 stream = true,
-                maxTokens = maxTokens
+                maxTokens = maxTokens,
+                attachedImage = attachedImage
             )
             var shouldRetryWithoutTools = false
             try {
@@ -1277,14 +1598,21 @@ class ByoAiClient(
                             return@execute
                         }
                         val (status, msg) = buildChatHttpErrorMessage(providerId, resp.status.value, rawErr, cleanKey)
-                        recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+                        recordModelResult(
+                            providerId = providerId,
+                            model = validatedModel,
+                            status = status,
+                            statusCode = resp.status.value,
+                            rawBody = rawErr,
+                            retryAfterMs = parseRetryAfterMs(resp)
+                        )
                         throw IllegalStateException(msg)
                     }
 
                     val parsed = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
                         emit(ByoStreamEvent.PartialText(partial))
                     }
-                    recordUsage(providerId, "OK")
+                    recordModelResult(providerId, validatedModel, null)
                     val fallbackText = if (parsed.toolCalls.isNotEmpty() && parsed.text.isBlank()) {
                         "I couldn't run tool actions in plain chat mode. Switch to a tool-supported model or ask a direct question."
                     } else {
@@ -1299,7 +1627,7 @@ class ByoAiClient(
             } catch (e: IllegalArgumentException) {
                 throw e
             } catch (_: Exception) {
-                recordUsage(providerId, "Network error")
+                recordModelResult(providerId, validatedModel, KeyCheckStatus.NETWORK_ERROR)
                 throw IllegalStateException("Network error while contacting $providerId.")
             }
             if (!shouldRetryWithoutTools) break
@@ -1316,7 +1644,8 @@ class ByoAiClient(
         toolSpecs: List<ToolSpec>,
         executeTool: suspend (name: String, args: Map<String, JsonElement>) -> ToolCallExecutionResult,
         toolLabel: (String) -> String = { it },
-        maxTokens: Int? = null
+        maxTokens: Int? = null,
+        attachedImage: Bitmap? = null
     ): Flow<AiStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider(providerId, model)
@@ -1339,7 +1668,8 @@ class ByoAiClient(
                 maxTokens = maxTokens,
                 tools = openAiTools.takeIf { it.length() > 0 },
                 toolChoice = "auto".takeIf { openAiTools.length() > 0 },
-                extraMessages = extraMessages
+                extraMessages = extraMessages,
+                attachedImage = attachedImage
             )
 
             var fallbackToPlainChat = false
@@ -1358,7 +1688,14 @@ class ByoAiClient(
                             return@execute
                         }
                         val (status, msg) = buildChatHttpErrorMessage(providerId, resp.status.value, rawErr, cleanKey)
-                        recordUsage(providerId, "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+                        recordModelResult(
+                            providerId = providerId,
+                            model = validatedModel,
+                            status = status,
+                            statusCode = resp.status.value,
+                            rawBody = rawErr,
+                            retryAfterMs = parseRetryAfterMs(resp)
+                        )
                         throw IllegalStateException(msg)
                     }
                     roundResult = consumeOpenAiStreamOrJson(resp, providerId, cleanKey) { partial ->
@@ -1373,7 +1710,7 @@ class ByoAiClient(
             } catch (e: IllegalArgumentException) {
                 throw e
             } catch (_: Exception) {
-                recordUsage(providerId, "Network error")
+                recordModelResult(providerId, validatedModel, KeyCheckStatus.NETWORK_ERROR)
                 throw IllegalStateException("Network error while contacting $providerId.")
             }
 
@@ -1386,7 +1723,8 @@ class ByoAiClient(
                     systemPrompt = buildPlainChatGuardPrompt(systemPrompt),
                     history = history,
                     userMessage = userMessage,
-                    maxTokens = maxTokens
+                    maxTokens = maxTokens,
+                    attachedImage = attachedImage
                 ).collect { evt ->
                     when (evt) {
                         is ByoStreamEvent.PartialText -> emit(AiStreamEvent.PartialText(evt.accumulated))
@@ -1404,7 +1742,7 @@ class ByoAiClient(
             }
 
             if (parsed.toolCalls.isEmpty()) {
-                recordUsage(providerId, "OK")
+                recordModelResult(providerId, validatedModel, null)
                 val fallback = if (toolsExecutedCount > 0 && lastToolSummary.isNotBlank()) {
                     lastToolSummary
                 } else {
@@ -1478,7 +1816,8 @@ class ByoAiClient(
             maxTokens = maxTokens,
             tools = null,
             toolChoice = null,
-            extraMessages = extraMessages
+            extraMessages = extraMessages,
+            attachedImage = attachedImage
         )
         runCatching {
             client.preparePost(endpoint) {
@@ -1500,7 +1839,7 @@ class ByoAiClient(
         }.onFailure { err ->
             if (err is CancellationException) throw err
         }
-        recordUsage(providerId, "OK")
+        recordModelResult(providerId, validatedModel, null)
         val finalFallback = lastToolSummary.ifBlank {
             "I reached the tool step limit before finishing. Please try a shorter request."
         }
@@ -1662,7 +2001,8 @@ class ByoAiClient(
         history: List<Pair<String, String>>,
         userMessage: String,
         maxTokens: Int = ANTHROPIC_DEFAULT_MAX_TOKENS,
-        stream: Boolean = false
+        stream: Boolean = false,
+        attachedImage: Bitmap? = null
     ): JSONObject {
         val normalizedTurns = mutableListOf<Pair<String, String>>()
         history.takeLast(10).forEach { (rawRole, content) ->
@@ -1688,8 +2028,28 @@ class ByoAiClient(
         }
 
         val messagesArr = JSONArray().apply {
-            normalizedTurns.forEach { (role, content) ->
-                put(JSONObject().put("role", role).put("content", content))
+            normalizedTurns.forEachIndexed { idx, (role, content) ->
+                val isLastUser = idx == normalizedTurns.lastIndex && role == "user" && attachedImage != null
+                if (isLastUser && attachedImage != null) {
+                    val base64Jpeg = encodeBitmapToBase64Jpeg(attachedImage)
+                    val blocks = JSONArray().apply {
+                        put(
+                            JSONObject()
+                                .put("type", "image")
+                                .put(
+                                    "source",
+                                    JSONObject()
+                                        .put("type", "base64")
+                                        .put("media_type", "image/jpeg")
+                                        .put("data", base64Jpeg)
+                                )
+                        )
+                        put(JSONObject().put("type", "text").put("text", content))
+                    }
+                    put(JSONObject().put("role", role).put("content", blocks))
+                } else {
+                    put(JSONObject().put("role", role).put("content", content))
+                }
             }
         }
 
@@ -1726,7 +2086,8 @@ class ByoAiClient(
         model: String,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        userMessage: String
+        userMessage: String,
+        attachedImage: Bitmap? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider("anthropic", model)
@@ -1735,7 +2096,8 @@ class ByoAiClient(
             systemPrompt = systemPrompt,
             history = history,
             userMessage = userMessage,
-            stream = false
+            stream = false,
+            attachedImage = attachedImage
         )
 
         val resp = try {
@@ -1748,18 +2110,25 @@ class ByoAiClient(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            recordUsage("anthropic", "Network error")
+            recordModelResult("anthropic", validatedModel, KeyCheckStatus.NETWORK_ERROR)
             throw IllegalStateException("Network error while contacting anthropic.")
         }
 
         val rawBody = runCatching { resp.bodyAsText() }.getOrDefault("")
         if (!resp.status.isSuccess()) {
             val (status, message) = buildChatHttpErrorMessage("anthropic", resp.status.value, rawBody, cleanKey)
-            recordUsage("anthropic", "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+            recordModelResult(
+                providerId = "anthropic",
+                model = validatedModel,
+                status = status,
+                statusCode = resp.status.value,
+                rawBody = rawBody,
+                retryAfterMs = parseRetryAfterMs(resp)
+            )
             throw IllegalStateException(message)
         }
         val text = extractAnthropicMessageText(rawBody)
-        recordUsage("anthropic", "OK")
+        recordModelResult("anthropic", validatedModel, null)
         text.ifBlank { "No text returned." }
     }
 
@@ -1768,7 +2137,8 @@ class ByoAiClient(
         model: String,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        userMessage: String
+        userMessage: String,
+        attachedImage: Bitmap? = null
     ): Flow<ByoStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         val validatedModel = validateModelForProvider("anthropic", model)
@@ -1777,7 +2147,8 @@ class ByoAiClient(
             systemPrompt = systemPrompt,
             history = history,
             userMessage = userMessage,
-            stream = true
+            stream = true,
+            attachedImage = attachedImage
         )
 
         try {
@@ -1790,7 +2161,14 @@ class ByoAiClient(
                 if (!resp.status.isSuccess()) {
                     val rawErr = runCatching { resp.bodyAsText() }.getOrDefault("")
                     val (status, msg) = buildChatHttpErrorMessage("anthropic", resp.status.value, rawErr, cleanKey)
-                    recordUsage("anthropic", "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+                    recordModelResult(
+                        providerId = "anthropic",
+                        model = validatedModel,
+                        status = status,
+                        statusCode = resp.status.value,
+                        rawBody = rawErr,
+                        retryAfterMs = parseRetryAfterMs(resp)
+                    )
                     throw IllegalStateException(msg)
                 }
 
@@ -1859,7 +2237,7 @@ class ByoAiClient(
                 } else {
                     accumulated.toString().trim()
                 }
-                recordUsage("anthropic", "OK")
+                recordModelResult("anthropic", validatedModel, null)
                 emit(ByoStreamEvent.Completed(finalText.ifBlank { "No text returned." }))
             }
         } catch (e: CancellationException) {
@@ -1869,7 +2247,7 @@ class ByoAiClient(
         } catch (e: IllegalArgumentException) {
             throw e
         } catch (_: Exception) {
-            recordUsage("anthropic", "Network error")
+            recordModelResult("anthropic", validatedModel, KeyCheckStatus.NETWORK_ERROR)
             throw IllegalStateException("Network error while contacting anthropic.")
         }
     }.flowOn(Dispatchers.IO)
@@ -1879,11 +2257,26 @@ class ByoAiClient(
         model: String,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        userMessage: String
+        userMessage: String,
+        attachedImage: Bitmap? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val targetModel = validateModelForProvider("gemini", model)
         val url = endpoints.geminiGenerateContentUrl(targetModel)
+        val userParts = JSONArray().apply {
+            if (attachedImage != null) {
+                val base64Jpeg = encodeBitmapToBase64Jpeg(attachedImage)
+                put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", base64Jpeg)
+                    )
+                )
+            }
+            put(JSONObject().put("text", userMessage))
+        }
         val contentsArr = JSONArray().apply {
             history.takeLast(10).forEach { (role, text) ->
                 put(
@@ -1895,7 +2288,7 @@ class ByoAiClient(
             put(
                 JSONObject()
                     .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+                    .put("parts", userParts)
             )
         }
         val body = JSONObject()
@@ -1911,14 +2304,21 @@ class ByoAiClient(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            recordUsage("gemini", "Network error")
+            recordModelResult("gemini", targetModel, KeyCheckStatus.NETWORK_ERROR)
             throw IllegalStateException("Network error while contacting gemini.")
         }
 
         val rawBody = runCatching { resp.bodyAsText() }.getOrDefault("")
         if (!resp.status.isSuccess()) {
             val (status, message) = buildChatHttpErrorMessage("gemini", resp.status.value, rawBody, cleanKey)
-            recordUsage("gemini", "HTTP ${resp.status.value}", isRateLimited = status == KeyCheckStatus.RATE_LIMITED)
+            recordModelResult(
+                providerId = "gemini",
+                model = targetModel,
+                status = status,
+                statusCode = resp.status.value,
+                rawBody = rawBody,
+                retryAfterMs = parseRetryAfterMs(resp)
+            )
             throw IllegalStateException(message)
         }
         val json = JSONObject(rawBody)
@@ -1930,7 +2330,7 @@ class ByoAiClient(
             ?.optString("text")
             ?.trim()
             .orEmpty()
-        recordUsage("gemini", "OK")
+        recordModelResult("gemini", targetModel, null)
         text.ifBlank { "No text returned." }
     }
 }

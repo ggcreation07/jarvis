@@ -49,10 +49,7 @@ class LocalDeviceCommandEngine(
 
         val lower = cleaned.lowercase(Locale.ROOT)
 
-        // 1. Restricted Android system toggles -> open safe Settings instead of pretending to toggle
-        matchRestrictedSystemToggle(cleaned, lower)?.let { return it }
-
-        // 2. Delegate deterministic device, settings, time/day, HUD & global navigation commands
+        // 1. Delegate deterministic device, settings, time/day, HUD, Bluetooth/Wi-Fi & global navigation commands
         val direct = DirectCommandMatcher.match(cleaned)
         if (direct is DirectActionMatch.ToolCall) {
             return LocalCommandMatch.ToolCommand(
@@ -61,6 +58,9 @@ class LocalDeviceCommandEngine(
                 requiredCapability = mapCapabilityForTool(direct.toolName, direct.args)
             )
         }
+
+        // 2. Restricted Android system toggles -> open safe Settings instead of pretending to toggle
+        matchRestrictedSystemToggle(cleaned, lower)?.let { return it }
 
         // 3. Local Accessibility screen reading & UI interaction commands (English, Hinglish, Hindi, Marathi)
         matchReadScreen(cleaned, lower)?.let { return it }
@@ -166,6 +166,8 @@ class LocalDeviceCommandEngine(
             "volume_up", "volume_down", "mute", "unmute" -> DeviceActionId.VOLUME_CONTROL
             "dnd_on", "dnd_off" -> DeviceActionId.DO_NOT_DISTURB
             "media_play_pause", "media_next", "media_prev" -> DeviceActionId.MEDIA_CONTROL
+            "bluetooth_on", "bluetooth_off" -> DeviceActionId.BLUETOOTH_DIRECT_TOGGLE
+            "wifi_on", "wifi_off" -> DeviceActionId.WIFI_DIRECT_TOGGLE
             else -> DeviceActionId.ANDROID_SETTINGS
         }
         "open_application" -> DeviceActionId.OPEN_APP

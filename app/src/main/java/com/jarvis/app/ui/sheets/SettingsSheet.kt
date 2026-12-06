@@ -33,6 +33,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -67,6 +69,8 @@ import com.jarvis.app.data.ai.ModelListSource
 import com.jarvis.app.data.ai.ProviderModelsUiState
 import com.jarvis.app.data.security.SecureSecretStore
 import com.jarvis.app.domain.model.BYO_LLM_PROVIDER_IDS
+import com.jarvis.app.domain.model.BrainConfig
+import com.jarvis.app.domain.model.FIREBASE_AI_MODELS
 import com.jarvis.app.domain.model.OverlayType
 import com.jarvis.app.domain.model.PROVIDER_CATALOG
 import com.jarvis.app.ui.JarvisViewModel
@@ -179,7 +183,14 @@ fun SettingsSheet(
                             val currentProvider = PROVIDER_CATALOG.firstOrNull { it.id == brain.activeProvider }
                                 ?: PROVIDER_CATALOG.first()
 
-                            if (currentProvider.id !in BYO_LLM_PROVIDER_IDS) {
+                            if (currentProvider.id == "auto") {
+                                MultiAiEnsembleSection(
+                                    brain = brain,
+                                    keyStatuses = keyStatuses,
+                                    providerModels = providerModels,
+                                    viewModel = viewModel
+                                )
+                            } else if (currentProvider.id == "firebase_ai") {
                                 Text(
                                     "Built-in Firebase AI Logic Models",
                                     style = MaterialTheme.typography.labelMedium,
@@ -488,7 +499,7 @@ fun SettingsSheet(
                                 colors = SliderDefaults.colors(thumbColor = hud.accent, activeTrackColor = hud.accent)
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { viewModel.voiceController.speak("J.A.R.V.I.S voice systems online.") }) {
+                                OutlinedButton(onClick = { viewModel.voiceController.speak("Jarvis voice systems online.") }) {
                                     Text("Test Speech")
                                 }
                             }
@@ -496,9 +507,93 @@ fun SettingsSheet(
                     }
                 }
 
-                if (matches("Activities Gestures Accessibility Notifications")) {
+                if (matches("Activities Gestures Accessibility Notifications Default Assistant Bluetooth Wifi")) {
                     item {
                         SectionCard("Activities, Gestures & System Helpers") {
+                            Text(
+                                text = "Default Assistant & Hardware Controls",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = hud.textPrimary
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = {
+                                        viewModel.openDefaultAssistantSettings()
+                                        viewModel.showBanner("Opening Default Assistant settings... Select J.A.R.V.I.S")
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = hud.accent,
+                                        contentColor = hud.background
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("open_default_assistant_button")
+                                ) {
+                                    Text("Set as Default Assistant")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.openOverlay(OverlayType.PERMISSION_ONBOARDING) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("open_permission_onboarding_button")
+                                ) {
+                                    Text("All Permissions")
+                                }
+                            }
+
+                            Text(
+                                text = "Quick Device Controls (Bluetooth & Wi-Fi):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = hud.textSecondary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { viewModel.setBluetoothEnabled(true) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = hud.accent.copy(alpha = 0.85f),
+                                        contentColor = hud.background
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_bluetooth_on_button")
+                                ) {
+                                    Text("Bluetooth ON")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.setBluetoothEnabled(false) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_bluetooth_off_button")
+                                ) {
+                                    Text("Bluetooth OFF")
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { viewModel.setWifiEnabled(true) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = hud.accent.copy(alpha = 0.85f),
+                                        contentColor = hud.background
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_wifi_on_button")
+                                ) {
+                                    Text("Wi-Fi ON")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.setWifiEnabled(false) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_wifi_off_button")
+                                ) {
+                                    Text("Wi-Fi OFF")
+                                }
+                            }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { viewModel.openOverlay(OverlayType.HANDS_FREE) }) {
                                     Text("Hands-free workspace")
@@ -895,12 +990,396 @@ private fun ApiKeyEntryRow(
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 colors = hudTextFieldColors(),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("api_key_input_$secretKey")
             )
             Button(
                 onClick = { onSave(text) },
-                colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background)
+                colors = ButtonDefaults.buttonColors(containerColor = hud.accent, contentColor = hud.background),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("api_key_save_$secretKey")
             ) { Text("Save") }
+        }
+    }
+}
+
+private fun secretKeyForUiProvider(providerId: String): String = when (providerId) {
+    "groq" -> SecureSecretStore.KEY_GROQ
+    "gemini" -> SecureSecretStore.KEY_GEMINI
+    "openrouter" -> SecureSecretStore.KEY_OPENROUTER
+    "nvidia" -> SecureSecretStore.KEY_NVIDIA
+    "mistral" -> SecureSecretStore.KEY_MISTRAL
+    "openai" -> SecureSecretStore.KEY_OPENAI
+    "anthropic" -> SecureSecretStore.KEY_ANTHROPIC
+    "xai" -> SecureSecretStore.KEY_XAI
+    else -> ""
+}
+
+@Composable
+private fun MultiAiEnsembleSection(
+    brain: BrainConfig,
+    keyStatuses: Map<String, KeyCheckStatus>,
+    providerModels: Map<String, ProviderModelsUiState>,
+    viewModel: JarvisViewModel
+) {
+    val hud = LocalJarvisColors.current
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshKeyStatuses()
+    }
+
+    val configuredByoProviders = remember(keyStatuses, providerModels) {
+        PROVIDER_CATALOG.filter { p ->
+            if (p.id !in BYO_LLM_PROVIDER_IDS) return@filter false
+            val secretKey = secretKeyForUiProvider(p.id)
+            val status = keyStatuses[secretKey] ?: KeyCheckStatus.EMPTY
+            val hasSecret = status != KeyCheckStatus.EMPTY
+            val hasModels = providerModels[p.id]?.models?.isNotEmpty() == true
+            hasSecret || hasModels
+        }
+    }
+
+    val totalByoModels = configuredByoProviders.sumOf { p ->
+        val loaded = providerModels[p.id]?.models?.size ?: 0
+        if (brain.multiAiAllModelsEnabled) {
+            if (loaded > 0) loaded.coerceAtMost(8) else 1
+        } else {
+            brain.multiAiSelectedModels[p.id]?.size ?: 0
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(hud.accent.copy(alpha = 0.12f))
+                .border(1.dp, hud.accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Multi-AI Ensemble Active",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = hud.accent
+                )
+                Text(
+                    text = if (configuredByoProviders.isEmpty()) {
+                        "Firebase AI active · Add Grok, OpenRouter, Groq, or other API keys below to run all models together."
+                    } else {
+                        "${configuredByoProviders.size + 1} platforms ready · $totalByoModels BYO + Firebase models racing together"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hud.textPrimary,
+                    modifier = Modifier.testTag("multi_ai_status_summary")
+                )
+            }
+            if (configuredByoProviders.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = { viewModel.refreshAllConfiguredProviderModels() },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("refresh_all_models_button")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh all models", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh All")
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = "Use all available models together",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = hud.textPrimary
+                )
+                Text(
+                    text = "Runs every available model from all saved API keys simultaneously for faster, smarter replies.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = hud.textSecondary
+                )
+            }
+            Switch(
+                checked = brain.multiAiAllModelsEnabled,
+                onCheckedChange = { viewModel.setMultiAiAllModels(it) },
+                modifier = Modifier.testTag("multi_ai_all_models_switch")
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = "Unify multi-model replies into one",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = hud.textPrimary
+                )
+                Text(
+                    text = "Combines answers from multiple responding models (e.g. Grok + OpenRouter) into a single Jarvis reply.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = hud.textSecondary
+                )
+            }
+            Switch(
+                checked = brain.multiAiCombineResponsesEnabled,
+                onCheckedChange = { viewModel.setMultiAiCombineResponses(it) },
+                modifier = Modifier.testTag("multi_ai_combine_switch")
+            )
+        }
+
+        configuredByoProviders.forEach { provider ->
+            val state = providerModels[provider.id] ?: ProviderModelsUiState(providerId = provider.id)
+            val status = keyStatuses[secretKeyForUiProvider(provider.id)] ?: KeyCheckStatus.NOT_VERIFIED
+            var localFilter by remember(provider.id) { mutableStateOf("") }
+            val explicitSelected = brain.multiAiSelectedModels[provider.id].orEmpty()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(hud.surfacePanel)
+                    .border(1.dp, hud.borderSubtle, RoundedCornerShape(12.dp))
+                    .padding(10.dp)
+                    .testTag("multi_provider_card_${provider.id}"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = provider.label.substringBefore(" ("),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = hud.textPrimary
+                        )
+                        val countSummary = when {
+                            state.models.isEmpty() -> "Default fallback active · Tap Refresh to list all models"
+                            brain.multiAiAllModelsEnabled && state.models.size <= 8 ->
+                                "All ${state.models.size} models active together"
+                            brain.multiAiAllModelsEnabled ->
+                                "Auto top 6 of ${state.models.size} models active"
+                            else -> "${explicitSelected.size} of ${state.models.size} selected"
+                        }
+                        Text(
+                            text = "$countSummary · Key: ${status.name.lowercase().replace('_', ' ')}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = hud.textSecondary
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.refreshModelsForProvider(provider.id) },
+                        enabled = !state.isLoading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("multi_provider_refresh_${provider.id}")
+                    ) {
+                        Text(if (state.isLoading) "…" else "Refresh", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (state.models.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { viewModel.selectAllModelsForProvider(provider.id) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("multi_provider_all_${provider.id}")
+                        ) {
+                            Text("All", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.clearModelsForProvider(provider.id) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("multi_provider_none_${provider.id}")
+                        ) {
+                            Text("None", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                if (state.models.size > 6) {
+                    OutlinedTextField(
+                        value = localFilter,
+                        onValueChange = { localFilter = it },
+                        placeholder = { Text("Filter ${provider.label.substringBefore(" (")} models…") },
+                        singleLine = true,
+                        colors = hudTextFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("multi_model_filter_${provider.id}")
+                    )
+                }
+
+                if (state.models.isNotEmpty()) {
+                    val filtered = remember(state.models, localFilter) {
+                        val q = localFilter.trim()
+                        if (q.isEmpty()) state.models
+                        else state.models.filter {
+                            it.id.contains(q, ignoreCase = true) || it.displayName.contains(q, ignoreCase = true)
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        filtered.forEach { m ->
+                            val isChecked = if (brain.multiAiAllModelsEnabled) {
+                                true
+                            } else {
+                                m.id in explicitSelected
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isChecked) hud.accent.copy(alpha = 0.12f) else hud.background.copy(alpha = 0.45f))
+                                    .clickable { viewModel.toggleMultiAiModel(provider.id, m.id) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("multi_model_checkbox_${provider.id}_${m.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = null,
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = hud.accent,
+                                        uncheckedColor = hud.textSecondary,
+                                        checkmarkColor = hud.background
+                                    )
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = m.id,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isChecked) hud.accent else hud.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (m.displayName.isNotBlank() && m.displayName != m.id) {
+                                        Text(
+                                            text = m.displayName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = hud.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Built-in Firebase AI multi-select card
+        val hasExplicitCustomMap = !brain.multiAiAllModelsEnabled && brain.multiAiSelectedModels.isNotEmpty()
+        val fbSelected = if (hasExplicitCustomMap) {
+            brain.multiAiSelectedModels["firebase_ai"].orEmpty()
+        } else {
+            listOf(brain.activeModel.takeIf { it in FIREBASE_AI_MODELS } ?: "gemini-3.8-flash")
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(hud.surfacePanel)
+                .border(1.dp, hud.borderSubtle, RoundedCornerShape(12.dp))
+                .padding(10.dp)
+                .testTag("multi_provider_card_firebase_ai"),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Built-in Firebase AI Logic",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = hud.textPrimary
+                    )
+                    Text(
+                        text = "${fbSelected.size} selected · Runs alongside your API keys",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = hud.textSecondary
+                    )
+                }
+                OutlinedButton(
+                    onClick = { viewModel.selectAllModelsForProvider("firebase_ai") },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("multi_provider_all_firebase_ai")
+                ) {
+                    Text("All", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FIREBASE_AI_MODELS.forEach { fbModel ->
+                    val checked = fbModel in fbSelected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (checked) hud.accent.copy(alpha = 0.12f) else hud.background.copy(alpha = 0.45f))
+                            .clickable { viewModel.toggleMultiAiModel("firebase_ai", fbModel) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("multi_model_checkbox_firebase_ai_$fbModel"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = hud.accent,
+                                uncheckedColor = hud.textSecondary,
+                                checkmarkColor = hud.background
+                            )
+                        )
+                        Text(
+                            text = fbModel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (checked) hud.accent else hud.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

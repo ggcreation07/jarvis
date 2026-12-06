@@ -25,8 +25,11 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.jarvis.app.domain.brain.DetectedEmotion
 import com.jarvis.app.domain.brain.LanguageDetectionManager
 import com.jarvis.app.domain.brain.UserLanguage
+import com.jarvis.app.domain.brain.VoiceAcousticMetrics
+import com.jarvis.app.domain.brain.VoiceEmotionAnalyzer
 import com.jarvis.app.domain.model.BrainConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -229,6 +232,18 @@ class VoiceController(private val context: Context) {
 
     private val _voiceError = MutableStateFlow<String?>(null)
     val voiceError: StateFlow<String?> = _voiceError.asStateFlow()
+
+    private val sessionRmsSamples = mutableListOf<Float>()
+
+    private val _lastAcousticMetrics = MutableStateFlow<VoiceAcousticMetrics?>(null)
+    val lastAcousticMetrics: StateFlow<VoiceAcousticMetrics?> = _lastAcousticMetrics.asStateFlow()
+
+    private val _currentDetectedEmotion = MutableStateFlow<DetectedEmotion?>(null)
+    val currentDetectedEmotion: StateFlow<DetectedEmotion?> = _currentDetectedEmotion.asStateFlow()
+
+    fun resetDetectedEmotion() {
+        _currentDetectedEmotion.value = null
+    }
 
     val voiceSelectionManager = VoiceSelectionManager()
     val languageDetectionManager = LanguageDetectionManager()
@@ -889,6 +904,7 @@ class VoiceController(private val context: Context) {
                 if (session == null || session.terminated || _voiceState.value != VoiceControllerState.LISTENING) return@runOnMain
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 _audioLevel.value = normalized
+                sessionRmsSamples.add(normalized)
             }
         }
 
@@ -978,6 +994,13 @@ class VoiceController(private val context: Context) {
                     ?.trim()
                     .orEmpty()
                 _partialTranscript.value = ""
+
+                val metrics = computeAcousticMetrics(sessionRmsSamples, durationMs)
+                _lastAcousticMetrics.value = metrics
+                if (text.isNotEmpty()) {
+                    val detectedEmotion = VoiceEmotionAnalyzer.analyze(text, metrics)
+                    _currentDetectedEmotion.value = detectedEmotion
+                }
 
                 if (_voiceState.value == VoiceControllerState.STOPPED) {
                     logEvent("CALLBACK_POST_STOP_IGNORED onResults session=${session.sessionId}")

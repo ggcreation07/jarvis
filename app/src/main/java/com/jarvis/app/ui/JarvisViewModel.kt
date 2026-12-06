@@ -219,6 +219,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshModelsForProvider(providerId: String) = runtime.refreshModelsForProvider(providerId)
 
+    fun refreshAllConfiguredProviderModels() = runtime.refreshAllConfiguredProviderModels()
+
+    fun setMultiAiAllModels(enabled: Boolean) = runtime.setMultiAiAllModels(enabled)
+
+    fun setMultiAiCombineResponses(enabled: Boolean) = runtime.setMultiAiCombineResponses(enabled)
+
+    fun toggleMultiAiModel(providerId: String, modelId: String) =
+        runtime.toggleMultiAiModel(providerId, modelId)
+
+    fun selectAllModelsForProvider(providerId: String) =
+        runtime.selectAllModelsForProvider(providerId)
+
+    fun clearModelsForProvider(providerId: String) =
+        runtime.clearModelsForProvider(providerId)
+
     fun selectProvider(providerId: String) = runtime.selectProvider(providerId)
 
     fun selectModel(providerId: String, modelId: String) = runtime.selectModel(providerId, modelId)
@@ -272,6 +287,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun openAccessibilitySettings() = runtime.openAccessibilitySettings()
 
     fun openDefaultAssistantSettings() = runtime.openDefaultAssistantSettings()
+
+    fun setBluetoothEnabled(enable: Boolean) {
+        val outcome = deviceController.setBluetoothEnabled(enable)
+        showBanner(outcome.summary)
+    }
+
+    fun setWifiEnabled(enable: Boolean) {
+        val outcome = deviceController.setWifiEnabled(enable)
+        showBanner(outcome.summary)
+    }
 
     fun openDndPolicySettings() = runtime.openDndPolicySettings()
 

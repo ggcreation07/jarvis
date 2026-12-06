@@ -3,8 +3,12 @@ package com.jarvis.app.platform
 import android.Manifest
 import android.app.NotificationManager
 import android.app.SearchManager
+import android.app.role.RoleManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,12 +16,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.jarvis.app.domain.model.AgendaItem
@@ -434,31 +440,152 @@ class DeviceController(private val context: Context) {
     }
 
     fun openDefaultAssistantSettings(): ActionOutcome {
-        val actions = listOf(
-            "android.settings.VOICE_ASSISTANT_SETTINGS",
-            Settings.ACTION_VOICE_INPUT_SETTINGS,
-            Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = runCatching { context.getSystemService(RoleManager::class.java) }.getOrNull()
+            if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)) {
+                val roleIntent = runCatching {
+                    roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT)
+                }.getOrNull()?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (roleIntent != null) {
+                    try {
+                        context.startActivity(roleIntent)
+                        return ActionOutcome(true, "Opened Assistant Role selection dialog.")
+                    } catch (e: Exception) {
+                        Log.w("DeviceController", "Role intent start failed", e)
+                    }
+                }
+            }
+        }
+
+        val candidates = listOf(
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+            Intent("android.settings.VOICE_ASSISTANT_SETTINGS"),
+            Intent("android.settings.ASSIST_GESTURE_SETTINGS"),
+            Intent("miui.intent.action.PREFERRED_APP"),
+            Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.applications.PreferredSettings")),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+            Intent(Settings.ACTION_SETTINGS)
         )
-        for (action in actions) {
+        for (intent in candidates) {
             try {
-                val intent = if (action == Settings.ACTION_APPLICATION_DETAILS_SETTINGS) {
-                    Intent(action, Uri.parse("package:${context.packageName}"))
-                } else {
-                    Intent(action)
-                }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
                 return ActionOutcome(true, "Opened Default Assistant settings.")
             } catch (_: Exception) {
-                // try next
+                // Try next candidate
             }
         }
+        return ActionOutcome(false, "Couldn't open Default Assistant settings.")
+    }
+
+    fun setBluetoothEnabled(enable: Boolean): ActionOutcome {
+        val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: BluetoothAdapter.getDefaultAdapter()
+            ?: return ActionOutcome(false, "Bluetooth hardware is not available on this device.")
+
         return try {
-            val general = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(general)
-            ActionOutcome(true, "Opened Android settings.")
+            val currentlyEnabled = runCatching { adapter.isEnabled }.getOrDefault(false)
+            if (enable) {
+                if (currentlyEnabled) {
+                    return ActionOutcome(true, "Bluetooth is already turned on.")
+                }
+                val directOk = runCatching {
+                    @Suppress("DEPRECATION")
+                    adapter.enable()
+                }.getOrDefault(false)
+                if (directOk) {
+                    ActionOutcome(true, "Bluetooth turned on.")
+                } else {
+                    val promptIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        context.startActivity(promptIntent)
+                        ActionOutcome(true, "Requested to turn on Bluetooth. Please confirm on screen.")
+                    } catch (_: Exception) {
+                        openSettingsScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+                        ActionOutcome(true, "Opened Bluetooth Settings to turn on Bluetooth.")
+                    }
+                }
+            } else {
+                if (!currentlyEnabled) {
+                    return ActionOutcome(true, "Bluetooth is already turned off.")
+                }
+                val directOk = runCatching {
+                    @Suppress("DEPRECATION")
+                    adapter.disable()
+                }.getOrDefault(false)
+                if (directOk) {
+                    ActionOutcome(true, "Bluetooth turned off.")
+                } else {
+                    openSettingsScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+                    ActionOutcome(true, "Opened Bluetooth Settings to turn off Bluetooth.")
+                }
+            }
         } catch (e: Exception) {
-            ActionOutcome(false, "Couldn't open Default Assistant settings: ${e.message}")
+            openSettingsScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+            ActionOutcome(true, "Opened Bluetooth Settings.")
+        }
+    }
+
+    fun setWifiEnabled(enable: Boolean): ActionOutcome {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return ActionOutcome(false, "Wi-Fi hardware is not available on this device.")
+
+        return try {
+            val currentlyEnabled = runCatching { wm.isWifiEnabled }.getOrDefault(false)
+            if (enable) {
+                if (currentlyEnabled) {
+                    return ActionOutcome(true, "Wi-Fi is already turned on.")
+                }
+                val directOk = runCatching {
+                    @Suppress("DEPRECATION")
+                    wm.setWifiEnabled(true)
+                }.getOrDefault(false)
+                if (directOk) {
+                    ActionOutcome(true, "Wi-Fi turned on.")
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val panelIntent = Intent(Settings.Panel.ACTION_WIFI)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        try {
+                            context.startActivity(panelIntent)
+                            return ActionOutcome(true, "Opened Wi-Fi quick panel.")
+                        } catch (_: Exception) {
+                            // Fall through to settings
+                        }
+                    }
+                    openSettingsScreen(Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+                    ActionOutcome(true, "Opened Wi-Fi Settings to turn on Wi-Fi.")
+                }
+            } else {
+                if (!currentlyEnabled) {
+                    return ActionOutcome(true, "Wi-Fi is already turned off.")
+                }
+                val directOk = runCatching {
+                    @Suppress("DEPRECATION")
+                    wm.setWifiEnabled(false)
+                }.getOrDefault(false)
+                if (directOk) {
+                    ActionOutcome(true, "Wi-Fi turned off.")
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val panelIntent = Intent(Settings.Panel.ACTION_WIFI)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        try {
+                            context.startActivity(panelIntent)
+                            return ActionOutcome(true, "Opened Wi-Fi quick panel.")
+                        } catch (_: Exception) {
+                            // Fall through to settings
+                        }
+                    }
+                    openSettingsScreen(Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+                    ActionOutcome(true, "Opened Wi-Fi Settings to turn off Wi-Fi.")
+                }
+            }
+        } catch (e: Exception) {
+            openSettingsScreen(Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+            ActionOutcome(true, "Opened Wi-Fi Settings.")
         }
     }
 

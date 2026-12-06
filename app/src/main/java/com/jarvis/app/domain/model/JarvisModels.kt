@@ -123,6 +123,9 @@ data class BrainConfig(
     val activeProvider: String = "auto", // "auto" | "firebase_ai" | "groq" | "gemini" | "openrouter" | "nvidia" | "mistral" | "openai" | "anthropic" | "xai"
     val activeModel: String = "gemini-3.8-flash",
     val providerModels: Map<String, String> = emptyMap(),
+    val multiAiAllModelsEnabled: Boolean = true,
+    val multiAiSelectedModels: Map<String, List<String>> = emptyMap(),
+    val multiAiCombineResponsesEnabled: Boolean = true,
     val conversationMode: Boolean = false,
     val agentsMode: Boolean = false,
     val selectedAgentId: String = "auto",
@@ -155,7 +158,9 @@ data class BrainConfig(
     val notificationReadingEnabled: Boolean = true,
     val excludedNotificationPackages: Set<String> = emptySet(),
     val bikeBluetoothAddress: String = "88:54:6B:40:CF:F6",
-    val bikeName: String = "Splendor XTEC 2.0"
+    val bikeName: String = "Splendor XTEC 2.0",
+    val emotionDetectionEnabled: Boolean = true,
+    val empatheticCompanionMode: Boolean = true
 )
 
 @Immutable

@@ -199,7 +199,7 @@ open class FirebaseAiService {
             ),
             entry(
                 "device_control",
-                "Control phone hardware or settings: flashlight_on, flashlight_off, volume_up, volume_down, mute, unmute, dnd_on, dnd_off, media_play_pause, media_next, media_prev, wifi_settings, bluetooth_settings.",
+                "Control phone hardware or settings: flashlight_on, flashlight_off, volume_up, volume_down, mute, unmute, dnd_on, dnd_off, bluetooth_on, bluetooth_off, wifi_on, wifi_off, media_play_pause, media_next, media_prev, wifi_settings, bluetooth_settings.",
                 mapOf("action" to Schema.string("One of the supported device actions"))
             ),
             entry(

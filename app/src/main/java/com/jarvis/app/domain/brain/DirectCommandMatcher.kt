@@ -126,6 +126,42 @@ object DirectCommandMatcher {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "dnd_off"))
         }
 
+        // Bluetooth control (English, Hinglish, Hindi, Marathi)
+        if (Regex("^(?:turn |switch )?on (?:the )?bluetooth$").matches(lower) ||
+            Regex("^(?:enable )?bluetooth on$").matches(lower) ||
+            Regex("^bluetooth (?:on|chalu|start|chalu karo|on karo|on kar|chalu kar|on do|chalu do)$").matches(lower) ||
+            Regex("^(?:on|chalu) (?:karo )?bluetooth$").matches(lower) ||
+            Regex("^ब्लूटूथ (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "bluetooth_on"))
+        }
+        if (Regex("^(?:turn |switch )?off (?:the )?bluetooth$").matches(lower) ||
+            Regex("^(?:disable )?bluetooth off$").matches(lower) ||
+            Regex("^bluetooth (?:off|band|stop|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
+            Regex("^(?:band|off) (?:karo )?bluetooth$").matches(lower) ||
+            Regex("^ब्लूटूथ (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "bluetooth_off"))
+        }
+
+        // Wi-Fi control (English, Hinglish, Hindi, Marathi)
+        if (Regex("^(?:turn |switch )?on (?:the )?wi-?fi$").matches(lower) ||
+            Regex("^(?:enable )?wi-?fi on$").matches(lower) ||
+            Regex("^wi-?fi (?:on|chalu|start|chalu karo|on karo|on kar|chalu kar|on do|chalu do)$").matches(lower) ||
+            Regex("^(?:on|chalu) (?:karo )?wi-?fi$").matches(lower) ||
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "wifi_on"))
+        }
+        if (Regex("^(?:turn |switch )?off (?:the )?wi-?fi$").matches(lower) ||
+            Regex("^(?:disable )?wi-?fi off$").matches(lower) ||
+            Regex("^wi-?fi (?:off|band|stop|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
+            Regex("^(?:band|off) (?:karo )?wi-?fi$").matches(lower) ||
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "wifi_off"))
+        }
+
         // Media transport
         if (Regex("^(pause|resume|play)( the)?( music| media)?$").matches(lower)) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "media_play_pause"))
@@ -177,7 +213,6 @@ object DirectCommandMatcher {
         }
         matchMessageCommand(cleaned)?.let { return it }
         matchCallCommand(cleaned, lower)?.let { return it }
-        matchCurrentLocationQuery(cleaned, lower)?.let { return it }
 
         // Quick Timer: "set a 5 minute timer" / "timer 30 seconds"
         val timerMin = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:min|minute|minutes)\\s*timer$").find(lower)
@@ -202,6 +237,7 @@ object DirectCommandMatcher {
 
         // Developer / Love Hacker social media follow/open links
         matchDeveloperSocialLink(lower)?.let { return it }
+        matchVisionQuery(cleaned, lower)?.let { return it }
 
         // Quick Open App: English, Hinglish, Hindi, Marathi
         matchOpenApp(cleaned)?.let { appTarget ->
@@ -502,15 +538,17 @@ object DirectCommandMatcher {
         return DirectActionMatch.ToolCall("make_call", mapOf("target" to target))
     }
 
-    private fun matchCurrentLocationQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
-        val matched = Regex("^(?:where am i|where i am|what(?:'s| is) my (?:current |exact |live )?location|tell me my (?:current )?location|show my (?:current )?location|my current location|current location)$").matches(lower) ||
-            Regex("^(?:meri |hamari |humari |mera )?(?:current |live |exact )?location (?:kya hai|batao|bata do|dikhao|kahan hai|check karo)$").matches(lower) ||
-            Regex("^(?:main|mein|mai|hum) (?:abhi )?(?:kahan|kaha) (?:hu|hun|hoon|hu abhi)(?: abhi)?$").matches(lower) ||
-            Regex("^(?:मेरी )?(?:करंट |वर्तमान )?लोकेशन (?:क्या है|बताओ|बताएं|दिखाओ|कहाँ है)$").matches(cleaned) ||
-            Regex("^(?:मैं|हम) (?:अभी )?(?:कहाँ|कहां) (?:हूँ|हूं|हैं)$").matches(cleaned) ||
-            Regex("^(?:माझं|माझे) (?:सध्याचे |करंट )?लोकेशन (?:काय आहे|सांग|सांगा|दाखवा)$").matches(cleaned) ||
-            Regex("^मी (?:आता )?कुठे आहे$").matches(cleaned)
+    private fun matchVisionQuery(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
+        val isFront = lower.contains("front") || lower.contains("selfie") || lower.contains("face") || lower.contains("kaisa dikh") || lower.contains("mera photo") || lower.contains("mujhe dekho") || lower.contains("सामने") || lower.contains("चेहरा") || lower.contains("स्वयं")
+        val isBack = lower.contains("back") || lower.contains("rear") || lower.contains("samne kya") || lower.contains("kya rakha") || lower.contains("dekh kar") || lower.contains("ye kya") || lower.contains("सामने क्या") || lower.contains("पीछे") || lower.contains("हे बघा")
+
+        val matched = isFront || isBack ||
+            lower.contains("kya dikh") || lower.contains("dekh kar batao") || lower.contains("camera open") ||
+            lower.contains("कहाँ देख") || lower.contains("क्या दिख रहा") || lower.contains("कॅमेरा")
+
         if (!matched) return null
-        return DirectActionMatch.ToolCall("get_current_location", emptyMap())
+        val facing = if (isFront && !isBack) "front" else "back"
+        val queryPrompt = cleaned.ifBlank { if (facing == "front") "What do I look like right now?" else "What is in front of the camera?" }
+        return DirectActionMatch.ToolCall("capture_vision_photo", mapOf("facing" to facing, "prompt" to queryPrompt))
     }
 }

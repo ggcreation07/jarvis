@@ -58,17 +58,28 @@ class JarvisOrchestrator(
     private val isFirebaseAiAvailable: () -> Boolean = { firebaseAiService.isAvailable() }
 ) {
     internal var multiAiHedgeDelayMs: Long = 900L
+    internal var ensembleFusionWaitMs: Long = 400L
 
     private val localEngine = LocalDeviceCommandEngine(toolExecutor, capabilityRegistry)
     private val followUpEngine = LocalFollowUpEngine(toolExecutor, capabilityRegistry)
     private val languageDetectionManager = LanguageDetectionManager()
+
+    private companion object {
+        const val LARGE_CATALOG_THRESHOLD = 8
+        const val MAX_AUTO_MODELS_PER_OVERSIZED_PROVIDER = 6
+        const val MAX_INITIAL_CONCURRENT_CANDIDATES = 12
+        const val MAX_ENSEMBLE_SYNTHESIS_INPUTS = 5
+        const val SYNTHESIS_TIMEOUT_MS = 2500L
+    }
 
     private data class AiBackendCandidate(
         val providerId: String,
         val model: String,
         val apiKey: String = "",
         val supportsTools: Boolean = true
-    )
+    ) {
+        fun candidateKey(): String = "$providerId::$model"
+    }
 
     private sealed interface CandidateRaceOutcome {
         data class Success(
@@ -1147,15 +1158,18 @@ class JarvisOrchestrator(
         val now = System.currentTimeMillis()
         val priorityOrder = listOf(
             "groq",
-            "gemini",
-            "openai",
-            "openrouter",
-            "mistral",
             "xai",
+            "openrouter",
+            "openai",
+            "gemini",
+            "mistral",
             "anthropic",
             "nvidia"
         )
-        val byoCandidates = mutableListOf<AiBackendCandidate>()
+        val perProviderLists = mutableListOf<List<AiBackendCandidate>>()
+        val hasExplicitCustomMap = !brainConfig.multiAiAllModelsEnabled &&
+            brainConfig.multiAiSelectedModels.isNotEmpty()
+
         if (!hasAttachedImage) {
             for (pid in priorityOrder) {
                 val keyName = secretKeyForProvider(pid)
@@ -1174,43 +1188,156 @@ class JarvisOrchestrator(
 
                 val cached = configStore.loadProviderModelsCache(pid)?.models.orEmpty()
                 val preferredModel = brainConfig.providerModels[pid]?.trim().orEmpty()
-                val chosenModel = resolveAutoModelForProvider(pid, preferredModel, cached)
-                    ?: continue
-                val supportsTools = if (pid in setOf("gemini", "anthropic")) {
-                    false
-                } else {
-                    cached.firstOrNull { it.id == chosenModel }?.supportsTools ?: true
+                val explicitForProvider = brainConfig.multiAiSelectedModels[pid]
+                    .orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+
+                val chosenModels: List<String> = when {
+                    hasExplicitCustomMap -> {
+                        if (explicitForProvider.isEmpty()) {
+                            emptyList()
+                        } else {
+                            explicitForProvider.mapNotNull { candidateId ->
+                                val valid = runCatching {
+                                    byoAiClient.validateModelForProvider(pid, candidateId)
+                                }.getOrNull() ?: return@mapNotNull null
+                                if (cached.isEmpty() || cached.any { it.id == valid }) valid else null
+                            }.distinct()
+                        }
+                    }
+                    cached.isNotEmpty() -> {
+                        val validCached = cached.mapNotNull { info ->
+                            runCatching {
+                                byoAiClient.validateModelForProvider(pid, info.id)
+                            }.getOrNull()?.let { validId -> info.copy(id = validId) }
+                        }.distinctBy { it.id }
+
+                        if (validCached.size <= LARGE_CATALOG_THRESHOLD) {
+                            // Prioritize preferred/tool-ready order while keeping ALL available models
+                            validCached.sortedByDescending { info ->
+                                (if (info.id == preferredModel) 100 else 0) +
+                                    (if (info.supportsTools != false) 10 else 0)
+                            }.map { it.id }
+                        } else {
+                            selectDiverseTopModels(
+                                providerId = pid,
+                                models = validCached,
+                                preferredIds = (explicitForProvider + preferredModel).filter { it.isNotBlank() },
+                                limit = MAX_AUTO_MODELS_PER_OVERSIZED_PROVIDER
+                            )
+                        }
+                    }
+                    else -> {
+                        listOfNotNull(resolveAutoModelForProvider(pid, preferredModel, emptyList()))
+                    }
                 }
-                byoCandidates.add(
-                    AiBackendCandidate(
-                        providerId = pid,
-                        model = chosenModel,
-                        apiKey = key,
-                        supportsTools = supportsTools
-                    )
-                )
+
+                if (chosenModels.isNotEmpty()) {
+                    val candidatesForPid = chosenModels.map { modelId ->
+                        val supportsTools = if (pid in setOf("gemini", "anthropic")) {
+                            false
+                        } else {
+                            cached.firstOrNull { it.id == modelId }?.supportsTools ?: true
+                        }
+                        AiBackendCandidate(
+                            providerId = pid,
+                            model = modelId,
+                            apiKey = key,
+                            supportsTools = supportsTools
+                        )
+                    }
+                    perProviderLists.add(candidatesForPid)
+                }
             }
         }
 
-        val firebaseCandidate = if (isFirebaseAiAvailable() && brainConfig.activeModel in FIREBASE_AI_MODELS) {
-            AiBackendCandidate(
-                providerId = "firebase_ai",
-                model = brainConfig.activeModel,
-                apiKey = "",
-                supportsTools = true
-            )
+        // Round-robin interleave across providers so every API platform launches concurrently
+        val interleavedByo = mutableListOf<AiBackendCandidate>()
+        val maxDepth = perProviderLists.maxOfOrNull { it.size } ?: 0
+        for (depth in 0 until maxDepth) {
+            for (providerList in perProviderLists) {
+                if (depth < providerList.size) {
+                    interleavedByo.add(providerList[depth])
+                }
+            }
+        }
+
+        val firebaseCandidates: List<AiBackendCandidate> = if (isFirebaseAiAvailable()) {
+            val fbModels = if (hasExplicitCustomMap && !hasAttachedImage) {
+                brainConfig.multiAiSelectedModels["firebase_ai"]
+                    .orEmpty()
+                    .filter { it in FIREBASE_AI_MODELS }
+                    .distinct()
+            } else {
+                listOfNotNull(brainConfig.activeModel.takeIf { it in FIREBASE_AI_MODELS } ?: "gemini-3.8-flash")
+            }
+            fbModels.map { fbModel ->
+                AiBackendCandidate(
+                    providerId = "firebase_ai",
+                    model = fbModel,
+                    apiKey = "",
+                    supportsTools = true
+                )
+            }
         } else {
-            null
+            emptyList()
         }
 
         return buildList {
             if (hasAttachedImage) {
-                firebaseCandidate?.let { add(it) }
+                addAll(firebaseCandidates)
             } else {
-                addAll(byoCandidates)
-                firebaseCandidate?.let { add(it) }
+                addAll(interleavedByo)
+                addAll(firebaseCandidates)
             }
         }
+    }
+
+    private fun selectDiverseTopModels(
+        providerId: String,
+        models: List<com.jarvis.app.data.ai.DynamicModelInfo>,
+        preferredIds: List<String>,
+        limit: Int
+    ): List<String> {
+        val picked = LinkedHashSet<String>()
+        val modelIdsSet = models.map { it.id }.toSet()
+        preferredIds.forEach { pref ->
+            if (pref in modelIdsSet && picked.size < limit) {
+                picked.add(pref)
+            }
+        }
+        val priorityFamilies = listOf(
+            "grok",
+            "claude",
+            "gpt-4o",
+            "gpt-5",
+            "gemini",
+            "deepseek",
+            "llama-3.3",
+            "qwen",
+            "mistral",
+            ":free",
+            "flash",
+            "mini"
+        )
+        for (family in priorityFamilies) {
+            if (picked.size >= limit) break
+            val match = models.firstOrNull { m ->
+                m.id !in picked && m.id.lowercase(Locale.ROOT).contains(family) && m.supportsTools != false
+            } ?: models.firstOrNull { m ->
+                m.id !in picked && m.id.lowercase(Locale.ROOT).contains(family)
+            }
+            if (match != null) {
+                picked.add(match.id)
+            }
+        }
+        for (m in models) {
+            if (picked.size >= limit) break
+            picked.add(m.id)
+        }
+        return picked.toList()
     }
 
     private fun resolveAutoModelForProvider(
@@ -1338,7 +1465,8 @@ class JarvisOrchestrator(
         emitActivities: suspend (List<ToolActivityItem>) -> Unit
     ): CandidateRaceOutcome = coroutineScope {
         val claimMutex = Mutex()
-        var winnerId: String? = null
+        var ownerKey: String? = null
+        var streamingOwnerKey: String? = null
         var winnerRanSideEffect = false
         val activeJobs = mutableMapOf<Int, Job>()
         val results = Channel<CandidateRaceOutcome>(Channel.UNLIMITED)
@@ -1347,6 +1475,7 @@ class JarvisOrchestrator(
 
         fun launchIndex(idx: Int) {
             val candidate = candidates[idx]
+            val candidateKey = candidate.candidateKey()
             val prompt = buildSystemPrompt(
                 config = config,
                 agentId = agentId,
@@ -1367,42 +1496,45 @@ class JarvisOrchestrator(
                         localActivities = localActivities,
                         claimTurnOwnership = { isSideEffect ->
                             claimMutex.withLock {
-                                val currentWinner = winnerId
-                                if (currentWinner != null && currentWinner != candidate.providerId) {
-                                    false
-                                } else {
-                                    if (currentWinner == null) {
-                                        winnerId = candidate.providerId
-                                        activeJobs.forEach { (otherIdx, otherJob) ->
-                                            if (otherIdx != idx) otherJob.cancel()
+                                if (isSideEffect) {
+                                    val currentOwner = ownerKey
+                                    if (currentOwner != null && currentOwner != candidateKey) {
+                                        false
+                                    } else {
+                                        if (currentOwner == null) {
+                                            ownerKey = candidateKey
+                                            streamingOwnerKey = candidateKey
+                                            activeJobs.forEach { (otherIdx, otherJob) ->
+                                                if (otherIdx != idx) otherJob.cancel()
+                                            }
                                         }
-                                    }
-                                    if (isSideEffect) {
                                         winnerRanSideEffect = true
+                                        true
                                     }
-                                    true
+                                } else {
+                                    if (winnerRanSideEffect && ownerKey != candidateKey) {
+                                        false
+                                    } else {
+                                        if (streamingOwnerKey == null) {
+                                            streamingOwnerKey = candidateKey
+                                        }
+                                        true
+                                    }
                                 }
                             }
                         },
                         emitSideEffect = emitSideEffect,
-                        emitStreaming = emitStreaming,
+                        emitStreaming = { text ->
+                            if (streamingOwnerKey == candidateKey) {
+                                emitStreaming(text)
+                            }
+                        },
                         emitActivities = { emitActivities(localActivities.toList()) }
                     )
-                    val claimed = claimMutex.withLock {
-                        val currentWinner = winnerId
-                        if (currentWinner != null && currentWinner != candidate.providerId) {
-                            false
-                        } else {
-                            if (currentWinner == null) {
-                                winnerId = candidate.providerId
-                                activeJobs.forEach { (otherIdx, otherJob) ->
-                                    if (otherIdx != idx) otherJob.cancel()
-                                }
-                            }
-                            true
-                        }
+                    val allowed = claimMutex.withLock {
+                        !(winnerRanSideEffect && ownerKey != candidateKey)
                     }
-                    if (!claimed) {
+                    if (!allowed) {
                         results.send(CandidateRaceOutcome.Cancelled(idx))
                     } else {
                         results.send(CandidateRaceOutcome.Success(idx, candidate, reply, localActivities.toList()))
@@ -1418,8 +1550,11 @@ class JarvisOrchestrator(
                         raw
                     }
                     claimMutex.withLock {
-                        if (winnerId == candidate.providerId && !winnerRanSideEffect) {
-                            winnerId = null
+                        if (ownerKey == candidateKey && !winnerRanSideEffect) {
+                            ownerKey = null
+                        }
+                        if (streamingOwnerKey == candidateKey && !winnerRanSideEffect) {
+                            streamingOwnerKey = null
                         }
                     }
                     results.send(CandidateRaceOutcome.Failed(idx, candidate, sanitized, localActivities.toList()))
@@ -1428,50 +1563,109 @@ class JarvisOrchestrator(
             activeJobs[idx] = job
         }
 
-        launchIndex(nextToLaunch++)
+        // Launch all selected/available models across configured providers concurrently right away
+        val initialWaveCount = candidates.size.coerceAtMost(MAX_INITIAL_CONCURRENT_CANDIDATES)
+        var inFlightCount = 0
+        while (nextToLaunch < initialWaveCount) {
+            launchIndex(nextToLaunch++)
+            inFlightCount++
+        }
 
-        var inFlightCount = 1
-        while (inFlightCount > 0 || nextToLaunch < candidates.size) {
-            val outcome = if (nextToLaunch < candidates.size && winnerId == null) {
-                val timedOutOrResult = withTimeoutOrNull(multiAiHedgeDelayMs) {
-                    results.receive()
-                }
-                if (timedOutOrResult == null) {
-                    if (nextToLaunch < candidates.size && winnerId == null) {
-                        launchIndex(nextToLaunch++)
-                        inFlightCount++
+        val collectedSuccesses = mutableListOf<CandidateRaceOutcome.Success>()
+        var ensembleDeadlineMs = Long.MAX_VALUE
+
+        while (inFlightCount > 0 || (collectedSuccesses.isEmpty() && nextToLaunch < candidates.size)) {
+            val outcome: CandidateRaceOutcome? = when {
+                collectedSuccesses.isNotEmpty() -> {
+                    val remainingWait = ensembleDeadlineMs - System.currentTimeMillis()
+                    if (remainingWait <= 0L) {
+                        null
+                    } else {
+                        withTimeoutOrNull(remainingWait) { results.receive() }
                     }
-                    continue
                 }
-                timedOutOrResult
-            } else {
-                results.receive()
+                nextToLaunch < candidates.size && !winnerRanSideEffect -> {
+                    val timedOutOrResult = withTimeoutOrNull(multiAiHedgeDelayMs) {
+                        results.receive()
+                    }
+                    if (timedOutOrResult == null) {
+                        if (nextToLaunch < candidates.size && !winnerRanSideEffect) {
+                            launchIndex(nextToLaunch++)
+                            inFlightCount++
+                        }
+                        continue
+                    }
+                    timedOutOrResult
+                }
+                else -> results.receive()
+            }
+
+            if (outcome == null) {
+                // Ensemble fusion window elapsed cleanly with >= 1 response ready
+                break
             }
 
             inFlightCount--
             when (outcome) {
                 is CandidateRaceOutcome.Success -> {
-                    activeJobs.values.forEach { it.cancel() }
-                    return@coroutineScope outcome
+                    if (winnerRanSideEffect) {
+                        activeJobs.values.forEach { it.cancel() }
+                        return@coroutineScope outcome
+                    }
+                    collectedSuccesses.add(outcome)
+                    if (collectedSuccesses.size == 1) {
+                        val shouldCollectMore = config.multiAiCombineResponsesEnabled &&
+                            candidates.size > 1 &&
+                            inFlightCount > 0
+                        if (!shouldCollectMore) {
+                            activeJobs.values.forEach { it.cancel() }
+                            return@coroutineScope outcome
+                        }
+                        val waitWindowMs = if (multiAiHedgeDelayMs < 200L) {
+                            (multiAiHedgeDelayMs * 2L).coerceIn(60L, 200L)
+                        } else {
+                            ensembleFusionWaitMs
+                        }
+                        ensembleDeadlineMs = System.currentTimeMillis() + waitWindowMs
+                    } else if (collectedSuccesses.size >= MAX_ENSEMBLE_SYNTHESIS_INPUTS || inFlightCount == 0) {
+                        break
+                    }
                 }
                 is CandidateRaceOutcome.Cancelled -> {
-                    if (winnerId == null && inFlightCount == 0 && nextToLaunch < candidates.size) {
+                    if (collectedSuccesses.isEmpty() && !winnerRanSideEffect && inFlightCount == 0 && nextToLaunch < candidates.size) {
                         launchIndex(nextToLaunch++)
                         inFlightCount++
                     }
                 }
                 is CandidateRaceOutcome.Failed -> {
-                    errors.add("${outcome.candidate.providerId}: ${outcome.errorMessage}")
+                    errors.add("${outcome.candidate.providerId} (${outcome.candidate.model}): ${outcome.errorMessage}")
                     if (winnerRanSideEffect) {
                         activeJobs.values.forEach { it.cancel() }
                         return@coroutineScope outcome
                     }
-                    if (winnerId == null && inFlightCount == 0 && nextToLaunch < candidates.size) {
+                    if (collectedSuccesses.isEmpty() && inFlightCount == 0 && nextToLaunch < candidates.size) {
                         launchIndex(nextToLaunch++)
                         inFlightCount++
                     }
                 }
             }
+        }
+
+        activeJobs.values.forEach { it.cancel() }
+
+        if (collectedSuccesses.isNotEmpty()) {
+            if (collectedSuccesses.size == 1 || !config.multiAiCombineResponsesEnabled) {
+                return@coroutineScope collectedSuccesses.first()
+            }
+            val unifiedOutcome = synthesizeMultiModelReplies(
+                successes = collectedSuccesses,
+                cleanInput = cleanInput,
+                isVoiceTurn = isVoiceTurn,
+                config = config,
+                agentId = agentId
+            )
+            emitStreaming(unifiedOutcome.replyText)
+            return@coroutineScope unifiedOutcome
         }
 
         val combinedError = if (errors.isEmpty()) {
@@ -1485,6 +1679,105 @@ class JarvisOrchestrator(
             errorMessage = combinedError,
             partialActivities = emptyList()
         )
+    }
+
+    private suspend fun synthesizeMultiModelReplies(
+        successes: List<CandidateRaceOutcome.Success>,
+        cleanInput: String,
+        isVoiceTurn: Boolean,
+        config: BrainConfig,
+        agentId: String
+    ): CandidateRaceOutcome.Success {
+        val meaningful = successes.filter { s ->
+            val t = s.replyText.trim()
+            t.isNotBlank() &&
+                !t.startsWith("I couldn't generate a response", ignoreCase = true) &&
+                t != "No text returned."
+        }
+        val pool = meaningful.ifEmpty { successes }
+        val distinctReplies = pool.distinctBy { it.replyText.trim() }
+        if (distinctReplies.size <= 1) {
+            return distinctReplies.first()
+        }
+
+        // Prefer a fast BYO candidate (with an OpenAI-compatible or direct endpoint) to fuse responses cleanly
+        val synthesizer = distinctReplies.firstOrNull {
+            it.candidate.providerId != "firebase_ai" && it.candidate.apiKey.isNotBlank()
+        }?.candidate ?: distinctReplies.first().candidate
+
+        if (synthesizer.providerId == "firebase_ai" || synthesizer.apiKey.isBlank()) {
+            return distinctReplies.maxByOrNull { it.replyText.length } ?: distinctReplies.first()
+        }
+
+        val collectedBlock = distinctReplies.take(MAX_ENSEMBLE_SYNTHESIS_INPUTS).mapIndexed { i, item ->
+            "[Model ${i + 1}: ${item.candidate.providerId}/${item.candidate.model}]\n${item.replyText.trim()}"
+        }.joinToString("\n\n---\n\n")
+
+        val agent = JARVIS_AGENTS.firstOrNull { it.id == agentId } ?: JARVIS_AGENTS.first()
+        val voiceRule = if (isVoiceTurn || config.conversationMode) {
+            "Keep the final spoken reply concise, warm, and natural (1-3 crisp sentences, plain text only, no markdown or raw links)."
+        } else {
+            "Be thorough, clear, well-structured, and accurate."
+        }
+        val synthSystemPrompt = """
+            You are Jarvis (${agent.name}), unifying multiple independent AI model answers into ONE single superior response.
+            Rules:
+            - Merge complementary facts, insights, and steps from all answers below into one cohesive reply.
+            - Resolve any contradictions accurately; discard weak or generic fluff.
+            - Never say "Model 1 said" or mention underlying AI providers/models unless explicitly asked.
+            - Respond in the same language/style as the user's request.
+            - $voiceRule
+        """.trimIndent()
+        val synthUserPrompt = """
+            User request:
+            $cleanInput
+
+            Independent model drafts to unify into one Jarvis answer:
+            $collectedBlock
+        """.trimIndent()
+
+        val fused = withTimeoutOrNull(SYNTHESIS_TIMEOUT_MS) {
+            runCatching {
+                when (synthesizer.providerId) {
+                    "gemini" -> byoAiClient.chatDirectGeminiRest(
+                        apiKey = synthesizer.apiKey,
+                        model = synthesizer.model,
+                        systemPrompt = synthSystemPrompt,
+                        history = emptyList(),
+                        userMessage = synthUserPrompt
+                    )
+                    "anthropic" -> byoAiClient.chatAnthropicMessages(
+                        apiKey = synthesizer.apiKey,
+                        model = synthesizer.model,
+                        systemPrompt = synthSystemPrompt,
+                        history = emptyList(),
+                        userMessage = synthUserPrompt
+                    )
+                    else -> byoAiClient.chatOpenAiCompatible(
+                        providerId = synthesizer.providerId,
+                        apiKey = synthesizer.apiKey,
+                        model = synthesizer.model,
+                        systemPrompt = synthSystemPrompt,
+                        history = emptyList(),
+                        userMessage = synthUserPrompt,
+                        maxTokens = if (isVoiceTurn) 220 else 700
+                    )
+                }
+            }.getOrNull()
+        }?.trim().orEmpty()
+
+        val isFusedValid = fused.isNotBlank() &&
+            !fused.startsWith("I couldn't generate a response", ignoreCase = true) &&
+            fused != "No text returned."
+
+        return if (isFusedValid) {
+            distinctReplies.first().copy(
+                replyText = fused,
+                activities = distinctReplies.flatMap { it.activities }.distinctBy { it.id }
+            )
+        } else {
+            distinctReplies.maxByOrNull { it.replyText.length } ?: distinctReplies.first()
+        }
     }
 
     private suspend fun executeAiCandidate(

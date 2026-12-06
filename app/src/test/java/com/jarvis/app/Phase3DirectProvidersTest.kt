@@ -770,4 +770,187 @@ class Phase3DirectProvidersTest {
             groqSlowServer.stop(0)
         }
     }
+
+    @Test
+    fun `auto mode runs all models from xai grok and openrouter together and unifies their responses`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val calledModels = CopyOnWriteArrayList<String>()
+        var synthesisObservedGrokAndOpenRouter = false
+
+        val ensembleServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        ensembleServer.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val reqBody = exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+            val json = runCatching { JSONObject(reqBody) }.getOrNull()
+            val model = json?.optString("model").orEmpty()
+            val messages = (json?.optJSONArray("messages")?.toString().orEmpty()).replace("\\/", "/")
+
+            val replyBody: String = when {
+                messages.contains("Independent model drafts to unify", ignoreCase = true) -> {
+                    synthesisObservedGrokAndOpenRouter =
+                        messages.contains("xai/", ignoreCase = true) &&
+                            messages.contains("openrouter/", ignoreCase = true)
+                    """{"choices":[{"message":{"content":"Unified Jarvis answer combining Grok and OpenRouter insights."}}]}"""
+                }
+                path.startsWith("/xai/") || path.startsWith("/openrouter/") -> {
+                    if (model.isNotBlank()) calledModels.add("$path::$model")
+                    val text = when {
+                        model == "grok-3" -> "Grok-3 analytical insight about clean energy."
+                        model == "grok-3-mini" -> "Grok-3-mini fast fact about solar efficiency."
+                        model == "openai/gpt-4o" -> "OpenRouter GPT-4o perspective on battery storage."
+                        model == "anthropic/claude-3.5-sonnet" -> "OpenRouter Claude nuance on grid stability."
+                        else -> "Reply from $model"
+                    }
+                    "data: ${JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("delta", JSONObject().put("content", text))))}\n\ndata: [DONE]\n"
+                }
+                else -> """{"error":{"message":"Unexpected path $path"}}"""
+            }
+            val contentType = if (replyBody.startsWith("data:")) "text/event-stream" else "application/json"
+            val bytes = replyBody.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.set("Content-Type", contentType)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        val port = ensembleServer.address.port
+        ensembleServer.start()
+        try {
+            val ensembleEndpoints = object : ProviderEndpoints by testEndpoints() {
+                override fun xaiChatUrl() = "http://127.0.0.1:$port/xai/v1/chat/completions"
+                override fun openRouterChatUrl() = "http://127.0.0.1:$port/openrouter/chat"
+            }
+            val client = ByoAiClient(endpoints = ensembleEndpoints)
+            val (orchestrator, secretStore, configStore) = createOrchestrator(app, client)
+            orchestrator.ensembleFusionWaitMs = 900L
+
+            secretStore.setSecret(SecureSecretStore.KEY_XAI, "xai-ensemble-key")
+            secretStore.setSecret(SecureSecretStore.KEY_OPENROUTER, "or-ensemble-key")
+            configStore.saveProviderModelsCache(
+                "xai",
+                listOf(
+                    com.jarvis.app.data.ai.DynamicModelInfo(id = "grok-3", providerId = "xai", supportsTools = true),
+                    com.jarvis.app.data.ai.DynamicModelInfo(id = "grok-3-mini", providerId = "xai", supportsTools = true)
+                ),
+                10_000L
+            )
+            configStore.saveProviderModelsCache(
+                "openrouter",
+                listOf(
+                    com.jarvis.app.data.ai.DynamicModelInfo(id = "openai/gpt-4o", providerId = "openrouter", supportsTools = true),
+                    com.jarvis.app.data.ai.DynamicModelInfo(id = "anthropic/claude-3.5-sonnet", providerId = "openrouter", supportsTools = true)
+                ),
+                10_000L
+            )
+
+            val events = orchestrator.executeTurn(
+                rawUserInput = "Compare solar energy and battery storage grid stability.",
+                attachedBitmap = null,
+                history = emptyList(),
+                brainConfig = BrainConfig(
+                    activeProvider = "auto",
+                    multiAiAllModelsEnabled = true,
+                    multiAiCombineResponsesEnabled = true
+                )
+            ).toList()
+
+            val finished = events.filterIsInstance<TurnProgressEvent.Finished>().last()
+            assertFalse("Expected ensemble turn to succeed: ${finished.replyText}", finished.isError)
+            assertTrue("Expected grok-3 to run: $calledModels", calledModels.any { it.endsWith("::grok-3") })
+            assertTrue("Expected grok-3-mini to run: $calledModels", calledModels.any { it.endsWith("::grok-3-mini") })
+            assertTrue("Expected openai/gpt-4o on OpenRouter to run: $calledModels", calledModels.any { it.endsWith("::openai/gpt-4o") })
+            assertTrue("Expected anthropic/claude-3.5-sonnet on OpenRouter to run: $calledModels", calledModels.any { it.endsWith("::anthropic/claude-3.5-sonnet") })
+            assertTrue("Expected unified synthesis prompt to merge Grok and OpenRouter outputs", synthesisObservedGrokAndOpenRouter)
+            assertEquals("Unified Jarvis answer combining Grok and OpenRouter insights.", finished.replyText)
+
+            // Verify custom subset selection runs ONLY selected models across both providers
+            calledModels.clear()
+            val subsetEvents = orchestrator.executeTurn(
+                rawUserInput = "Summarize solar storage.",
+                attachedBitmap = null,
+                history = emptyList(),
+                brainConfig = BrainConfig(
+                    activeProvider = "auto",
+                    multiAiAllModelsEnabled = false,
+                    multiAiSelectedModels = mapOf(
+                        "xai" to listOf("grok-3-mini"),
+                        "openrouter" to listOf("anthropic/claude-3.5-sonnet")
+                    ),
+                    multiAiCombineResponsesEnabled = true
+                )
+            ).toList()
+            val subsetFinished = subsetEvents.filterIsInstance<TurnProgressEvent.Finished>().last()
+            assertFalse(subsetFinished.isError)
+            assertTrue(calledModels.any { it.endsWith("::grok-3-mini") })
+            assertTrue(calledModels.any { it.endsWith("::anthropic/claude-3.5-sonnet") })
+            assertFalse("Unselected grok-3 should not be invoked in custom subset", calledModels.any { it.endsWith("::grok-3") })
+            assertFalse("Unselected openai/gpt-4o should not be invoked in custom subset", calledModels.any { it.endsWith("::openai/gpt-4o") })
+        } finally {
+            ensembleServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `adding grok and openrouter keys keeps auto mode active and allows selecting multiple models in settings`() = runBlocking {
+        mockResponses["/xai/v1/models"] = MockHttpReply(200, """{"data":[{"id":"grok-3"},{"id":"grok-3-mini"}]}""")
+        mockResponses["/xai/v1/chat/completions"] = MockHttpReply(200, """{"choices":[{"message":{"content":"ok"}}]}""")
+        mockResponses["/openrouter/auth/key"] = MockHttpReply(200, """{"data":{"label":"test-or"}}""")
+        mockResponses["/openrouter/models"] = MockHttpReply(
+            200,
+            """{"data":[{"id":"openai/gpt-4o","supported_parameters":["tools"]},{"id":"anthropic/claude-3.5-sonnet","supported_parameters":["tools"]}]}"""
+        )
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val runtime = JarvisAssistantRuntime.getInstance(app)
+        val viewModel = JarvisViewModel(app)
+        runtime.byoAiClientOverride = ByoAiClient(endpoints = testEndpoints())
+
+        runtime.selectProvider("auto")
+        pumpUntil { runtime.brainConfig.value.activeProvider == "auto" }
+
+        runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_XAI, "xai", "xai-key-multi")
+        pumpUntil {
+            runtime.keyStatuses.value[SecureSecretStore.KEY_XAI] == KeyCheckStatus.WORKING &&
+                runtime.providerModels.value["xai"]?.models?.size == 2
+        }
+        runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_OPENROUTER, "openrouter", "sk-or-multi")
+        pumpUntil {
+            runtime.keyStatuses.value[SecureSecretStore.KEY_OPENROUTER] == KeyCheckStatus.WORKING &&
+                runtime.providerModels.value["openrouter"]?.models?.size == 2
+        }
+
+        // Saving multiple keys while in Auto mode must keep Auto Multi-AI active
+        assertEquals("auto", runtime.brainConfig.value.activeProvider)
+        assertTrue(runtime.brainConfig.value.multiAiAllModelsEnabled)
+
+        // User can toggle multiple specific models simultaneously across both providers
+        viewModel.toggleMultiAiModel("xai", "grok-3")
+        pumpUntil { !runtime.brainConfig.value.multiAiAllModelsEnabled }
+        assertEquals(listOf("grok-3-mini"), runtime.brainConfig.value.multiAiSelectedModels["xai"])
+        assertEquals(
+            listOf("openai/gpt-4o", "anthropic/claude-3.5-sonnet"),
+            runtime.brainConfig.value.multiAiSelectedModels["openrouter"]
+        )
+
+        // Render SettingsSheet in Auto Multi-AI mode and verify clean composition
+        val activityController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = activityController.get()
+        try {
+            activity.setContent {
+                JarvisTheme(screenConfig = ScreenConfig()) {
+                    SettingsSheet(viewModel = viewModel, onClose = {})
+                }
+            }
+            ShadowLooper.runUiThreadTasks()
+            assertEquals("auto", viewModel.brainConfig.value.activeProvider)
+        } finally {
+            activityController.pause().stop().destroy()
+            runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_XAI, "xai", "")
+            runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_OPENROUTER, "openrouter", "")
+            runtime.setMultiAiAllModels(true)
+            pumpUntil {
+                runtime.keyStatuses.value[SecureSecretStore.KEY_XAI] == KeyCheckStatus.EMPTY &&
+                    runtime.keyStatuses.value[SecureSecretStore.KEY_OPENROUTER] == KeyCheckStatus.EMPTY &&
+                    runtime.brainConfig.value.multiAiAllModelsEnabled
+            }
+        }
+    }
 }

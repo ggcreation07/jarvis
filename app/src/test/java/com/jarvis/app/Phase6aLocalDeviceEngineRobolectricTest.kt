@@ -449,22 +449,20 @@ class Phase6aLocalDeviceEngineRobolectricTest {
             assertTrue("Expected Accessibility guidance for '$cmd': ${res.replyText}", res.replyText.contains("Accessibility", ignoreCase = true))
         }
 
-        // 3. Restricted Wi-Fi / Bluetooth / Mobile Data toggles open safe settings & report restricted (ok=false)
-        val wifiFin = orchestrator.executeTurn("वाईफाई चालू करो", null, emptyList(), BrainConfig())
-            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
-        assertTrue(wifiFin.isError)
-        assertTrue(wifiFin.replyText.contains("restrict", ignoreCase = true))
-        assertEquals(Settings.ACTION_WIFI_SETTINGS, Shadows.shadowOf(app).nextStartedActivity?.action)
-
-        val btFin = orchestrator.executeTurn("bluetooth on karo", null, emptyList(), BrainConfig())
-            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
-        assertTrue(btFin.isError)
-        assertEquals(Settings.ACTION_BLUETOOTH_SETTINGS, Shadows.shadowOf(app).nextStartedActivity?.action)
-
+        // 3. Restricted Mobile Data toggle opens safe settings & reports restricted (ok=false)
         val dataFin = orchestrator.executeTurn("मोबाइल डेटा बंद करा", null, emptyList(), BrainConfig())
             .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
         assertTrue(dataFin.isError)
         assertEquals(Settings.ACTION_WIRELESS_SETTINGS, Shadows.shadowOf(app).nextStartedActivity?.action)
+
+        // 4. Bluetooth and Wi-Fi now toggle directly via DeviceController instead of falsely claiming restricted
+        val btFin = orchestrator.executeTurn("bluetooth on karo", null, emptyList(), BrainConfig())
+            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(btFin.isError)
+
+        val wifiFin = orchestrator.executeTurn("वाईफाई चालू करो", null, emptyList(), BrainConfig())
+            .toList().filterIsInstance<TurnProgressEvent.Finished>().last()
+        assertFalse(wifiFin.isError)
     }
 
     @Test
@@ -681,5 +679,63 @@ class Phase6aLocalDeviceEngineRobolectricTest {
             assertFalse(voiceController.isOfflineSpeechRecognitionConfirmed())
         }
         assertEquals(0, spyAi.streamCalls.get())
+    }
+
+    @Test
+    fun `bluetooth and wifi direct commands route locally and execute via device controller`() = runBlocking {
+        val dc = DeviceController(app)
+        val btOnOutcome = dc.setBluetoothEnabled(true)
+        assertNotNull(btOnOutcome.summary)
+
+        val btOffOutcome = dc.setBluetoothEnabled(false)
+        assertNotNull(btOffOutcome.summary)
+
+        val wifiOnOutcome = dc.setWifiEnabled(true)
+        assertNotNull(wifiOnOutcome.summary)
+
+        val wifiOffOutcome = dc.setWifiEnabled(false)
+        assertNotNull(wifiOffOutcome.summary)
+
+        val assistantOutcome = dc.openDefaultAssistantSettings()
+        assertTrue(assistantOutcome.ok)
+        assertTrue(assistantOutcome.summary.contains("Assistant", ignoreCase = true) || assistantOutcome.summary.contains("Settings", ignoreCase = true))
+
+        val executor = ToolExecutor(
+            repository = repo,
+            configStore = configStore,
+            httpTools = JarvisHttpTools(),
+            telemetry = DeviceTelemetry(app),
+            deviceController = dc,
+            firebaseAiService = SpyFirebaseAiService(available = false),
+            remotePcClient = RemotePcClient(app),
+            tvControlClient = TvControlClient(),
+            nowMs = { testNowMs },
+            appContext = app
+        )
+        val engine = LocalDeviceCommandEngine(executor)
+
+        // English commands
+        val btMatch = engine.match("turn on bluetooth")
+        assertTrue(btMatch is LocalCommandMatch.ToolCommand)
+        assertEquals("device_control", (btMatch as LocalCommandMatch.ToolCommand).toolName)
+        assertEquals("bluetooth_on", btMatch.args["action"])
+
+        val btOffMatch = engine.match("switch off bluetooth")
+        assertTrue(btOffMatch is LocalCommandMatch.ToolCommand)
+        assertEquals("bluetooth_off", (btOffMatch as LocalCommandMatch.ToolCommand).args["action"])
+
+        // Hinglish commands
+        val wifiHinglishMatch = engine.match("wifi chalu karo")
+        assertTrue(wifiHinglishMatch is LocalCommandMatch.ToolCommand)
+        assertEquals("wifi_on", (wifiHinglishMatch as LocalCommandMatch.ToolCommand).args["action"])
+
+        val wifiOffHinglishMatch = engine.match("wifi band karo")
+        assertTrue(wifiOffHinglishMatch is LocalCommandMatch.ToolCommand)
+        assertEquals("wifi_off", (wifiOffHinglishMatch as LocalCommandMatch.ToolCommand).args["action"])
+
+        // Execution does NOT block for confirmation (normal hardware toggle)
+        val execResult = engine.execute("bluetooth on") { }
+        assertTrue(execResult.handled)
+        assertFalse(execResult.awaitingConfirmation)
     }
 }

@@ -1594,6 +1594,131 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         return job
     }
 
+    fun refreshAllConfiguredProviderModels(): Job {
+        return runtimeScope.launch {
+            BYO_LLM_PROVIDER_IDS.forEach { pid ->
+                val secretName = secretKeyForProvider(pid)
+                if (secretName.isNotBlank() && secretStore.getSecret(secretName).isNotBlank()) {
+                    refreshModelsForProvider(pid)
+                }
+            }
+        }
+    }
+
+    private fun buildMaterializedMultiAiSelection(
+        cur: BrainConfig,
+        configuredKeys: Map<String, Boolean>
+    ): MutableMap<String, List<String>> {
+        val map = mutableMapOf<String, List<String>>()
+        BYO_LLM_PROVIDER_IDS.forEach { pid ->
+            val secretName = secretKeyForProvider(pid)
+            val hasSecret = configuredKeys[secretName] == true ||
+                (_keyStatuses.value[secretName]?.let { it != KeyCheckStatus.EMPTY } == true)
+            if (hasSecret) {
+                val loaded = _providerModels.value[pid]?.models?.map { it.id }.orEmpty()
+                if (loaded.isNotEmpty()) {
+                    map[pid] = loaded
+                }
+            }
+        }
+        val defaultFb = cur.activeModel.takeIf { it in FIREBASE_AI_MODELS } ?: "gemini-3.8-flash"
+        map["firebase_ai"] = listOf(defaultFb)
+        return map
+    }
+
+    fun setMultiAiAllModels(enabled: Boolean) {
+        updateBrain { cur ->
+            cur.copy(
+                activeProvider = "auto",
+                multiAiAllModelsEnabled = enabled
+            )
+        }
+    }
+
+    fun setMultiAiCombineResponses(enabled: Boolean) {
+        updateBrain { cur ->
+            cur.copy(multiAiCombineResponsesEnabled = enabled)
+        }
+    }
+
+    fun toggleMultiAiModel(providerId: String, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        runtimeScope.launch {
+            val configuredKeys = secretStore.allConfiguredKeys()
+            brainUpdateMutex.withLock {
+                configStore.updateBrainConfig { cur ->
+                    val base = if (cur.multiAiAllModelsEnabled) {
+                        buildMaterializedMultiAiSelection(cur, configuredKeys)
+                    } else {
+                        cur.multiAiSelectedModels.toMutableMap()
+                    }
+                    val currentList = base[providerId].orEmpty().toMutableList()
+                    if (clean in currentList) {
+                        currentList.remove(clean)
+                    } else {
+                        currentList.add(clean)
+                    }
+                    base[providerId] = currentList.distinct()
+                    cur.copy(
+                        activeProvider = "auto",
+                        multiAiAllModelsEnabled = false,
+                        multiAiSelectedModels = base
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectAllModelsForProvider(providerId: String) {
+        runtimeScope.launch {
+            val configuredKeys = secretStore.allConfiguredKeys()
+            brainUpdateMutex.withLock {
+                configStore.updateBrainConfig { cur ->
+                    val allForProvider = if (providerId == "firebase_ai") {
+                        FIREBASE_AI_MODELS
+                    } else {
+                        _providerModels.value[providerId]?.models?.map { it.id }.orEmpty()
+                    }
+                    val base = if (cur.multiAiAllModelsEnabled) {
+                        buildMaterializedMultiAiSelection(cur, configuredKeys)
+                    } else {
+                        cur.multiAiSelectedModels.toMutableMap()
+                    }
+                    if (allForProvider.isNotEmpty()) {
+                        base[providerId] = allForProvider.distinct()
+                    }
+                    cur.copy(
+                        activeProvider = "auto",
+                        multiAiAllModelsEnabled = false,
+                        multiAiSelectedModels = base
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearModelsForProvider(providerId: String) {
+        runtimeScope.launch {
+            val configuredKeys = secretStore.allConfiguredKeys()
+            brainUpdateMutex.withLock {
+                configStore.updateBrainConfig { cur ->
+                    val base = if (cur.multiAiAllModelsEnabled) {
+                        buildMaterializedMultiAiSelection(cur, configuredKeys)
+                    } else {
+                        cur.multiAiSelectedModels.toMutableMap()
+                    }
+                    base[providerId] = emptyList()
+                    cur.copy(
+                        activeProvider = "auto",
+                        multiAiAllModelsEnabled = false,
+                        multiAiSelectedModels = base
+                    )
+                }
+            }
+        }
+    }
+
     fun selectProvider(providerId: String) {
         updateBrain { cur ->
             val nextModel = if (providerId in setOf("auto", "firebase_ai")) {
@@ -1652,7 +1777,7 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.EMPTY)
                 return@launch
             }
-            if (providerId.isNotBlank()) {
+            if (providerId.isNotBlank() && brainConfig.value.activeProvider != "auto") {
                 selectProvider(providerId)
             }
             _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.CHECKING)

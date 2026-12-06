@@ -94,8 +94,9 @@ internal fun isDndPolicyGranted(context: Context): Boolean {
 internal fun isDefaultAssistantHeld(context: Context): Boolean {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val roleManager = runCatching { context.getSystemService(RoleManager::class.java) }.getOrNull()
-        if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)) {
-            return runCatching { roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)
+        if (roleManager != null) {
+            val isHeld = runCatching { roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT) }.getOrDefault(false)
+            if (isHeld) return true
         }
     }
     val assistantSetting = runCatching {
@@ -536,6 +537,7 @@ fun PermissionOnboardingSheet(
                                     if (intent != null) {
                                         launchedRolePopup = runCatching {
                                             assistantRoleLauncher.launch(intent)
+                                            viewModel.showBanner("Select J.A.R.V.I.S as your default assistant")
                                             true
                                         }.getOrDefault(false)
                                     }
@@ -543,6 +545,7 @@ fun PermissionOnboardingSheet(
                             }
                             if (!launchedRolePopup) {
                                 viewModel.openDefaultAssistantSettings()
+                                viewModel.showBanner("Opening Default Assistant settings... Select J.A.R.V.I.S")
                             }
                         },
                         actionLabel = "Set Default Assistant"

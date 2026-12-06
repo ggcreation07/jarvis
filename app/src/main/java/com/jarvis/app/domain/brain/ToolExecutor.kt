@@ -891,6 +891,10 @@ class ToolExecutor(
                     "unmute" -> deviceController.adjustVolume("unmute")
                     "dnd_on" -> deviceController.setDoNotDisturb(true)
                     "dnd_off" -> deviceController.setDoNotDisturb(false)
+                    "bluetooth_on" -> deviceController.setBluetoothEnabled(true)
+                    "bluetooth_off" -> deviceController.setBluetoothEnabled(false)
+                    "wifi_on" -> deviceController.setWifiEnabled(true)
+                    "wifi_off" -> deviceController.setWifiEnabled(false)
                     "media_play_pause" -> deviceController.sendMediaKey("play_pause")
                     "media_next" -> deviceController.sendMediaKey("next")
                     "media_prev" -> deviceController.sendMediaKey("previous")
@@ -948,6 +952,30 @@ class ToolExecutor(
                     .ifBlank { strArg(args, "name") }
                 val outcome = deviceController.dialNumberOrTarget(target)
                 if (outcome.ok) ok(normalizedName, outcome.summary) else fail(normalizedName, outcome.summary)
+            }
+            "capture_vision_photo" -> {
+                val facing = strArg(args, "facing").lowercase(Locale.ROOT)
+                val facingFront = facing == "front" || facing.contains("selfie") || facing.contains("face")
+                val ctx = appContext
+                if (ctx == null) {
+                    fail("capture_vision_photo", "Application context is not available for background camera capture.")
+                } else {
+                    val visionEngine = com.jarvis.app.platform.BackgroundVisionCaptureEngine(ctx)
+                    val bitmap = visionEngine.captureBackgroundPhoto(facingFront)
+                    if (bitmap != null) {
+                        ToolCallExecutionResult(
+                            toolName = "capture_vision_photo",
+                            ok = true,
+                            summary = "Captured $facing camera photo successfully in the background.",
+                            payload = buildJsonObject {
+                                put("status", "ok")
+                                put("facing", facing)
+                            }
+                        )
+                    } else {
+                        fail("capture_vision_photo", "Could not capture $facing camera photo in the background. Check camera permission.")
+                    }
+                }
             }
             "navigate_to" -> {
                 val dest = strArg(args, "destination")

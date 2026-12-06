@@ -4,7 +4,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -305,9 +310,6 @@ private fun RgbBottomWaveLines(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var phase by remember { mutableFloatStateOf(0f) }
-
     val targetEnergy = when (state) {
         OrbState.IDLE -> 0.24f
         OrbState.LISTENING -> (0.58f + audioLevel.coerceIn(0f, 1f) * 0.42f).coerceIn(0.58f, 1f)
@@ -320,27 +322,23 @@ private fun RgbBottomWaveLines(
         label = "rgbWaveEnergy"
     )
 
-    val speedMultiplier = when (state) {
-        OrbState.IDLE -> 1.6f
-        OrbState.LISTENING -> 2.8f + audioLevel.coerceIn(0f, 1f) * 2.2f
-        OrbState.THINKING -> 3.6f
-        OrbState.SPEAKING -> 3.0f + speakingLevel.coerceIn(0f, 1f) * 2.4f
+    val durationMs = when (state) {
+        OrbState.IDLE -> 3600
+        OrbState.LISTENING -> (2400 - (audioLevel.coerceIn(0f, 1f) * 1000f).toInt()).coerceAtLeast(1200)
+        OrbState.THINKING -> 1500
+        OrbState.SPEAKING -> (2100 - (speakingLevel.coerceIn(0f, 1f) * 900f).toInt()).coerceAtLeast(1100)
     }
 
-    LaunchedEffect(lifecycleOwner, speedMultiplier) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var lastNs = 0L
-            while (true) {
-                withFrameNanos { frameNs ->
-                    if (lastNs != 0L) {
-                        val dt = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                        phase = (phase + dt * speedMultiplier) % 628.3185f
-                    }
-                    lastNs = frameNs
-                }
-            }
-        }
-    }
+    val infiniteTransition = rememberInfiniteTransition(label = "rgbWaveTransition")
+    val phase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = durationMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "rgbPhase"
+    )
 
     val stateDesc = when (state) {
         OrbState.IDLE -> "Jarvis assistant, tap to speak"
@@ -349,12 +347,13 @@ private fun RgbBottomWaveLines(
         OrbState.SPEAKING -> "Jarvis speaking, tap to interrupt"
     }
 
+    // Pre-allocated reusable Path instances to prevent heap churn & garbage collection stalls
+    val recycledPaths = remember { List(3) { Path() } }
+
     val lineColors = remember {
         listOf(
             VoiceCyan,
             VoiceMagenta,
-            VoiceBlue,
-            VoiceGreen,
             VoiceAmber
         )
     }
@@ -377,66 +376,69 @@ private fun RgbBottomWaveLines(
     ) {
         val w = size.width
         val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
         val midY = h * 0.56f
-        val maxAmp = h * 0.34f * energy
+        val maxAmp = h * 0.32f * energy
 
-        // Soft RGB bottom ribbon glow behind the lines
-        val bottomGlowBrush = Brush.horizontalGradient(
+        // Soft RGB ambient glow behind lines
+        val glowBrush = Brush.horizontalGradient(
             colorStops = arrayOf(
                 0.00f to Color.Transparent,
-                0.15f to VoiceBlue.copy(alpha = 0.22f * energy),
-                0.35f to VoiceCyan.copy(alpha = 0.30f * energy),
-                0.52f to VoiceMagenta.copy(alpha = 0.34f * energy),
-                0.70f to VoiceRed.copy(alpha = 0.26f * energy),
-                0.86f to VoiceAmber.copy(alpha = 0.22f * energy),
+                0.20f to VoiceBlue.copy(alpha = 0.22f * energy),
+                0.40f to VoiceCyan.copy(alpha = 0.32f * energy),
+                0.60f to VoiceMagenta.copy(alpha = 0.32f * energy),
+                0.80f to VoiceAmber.copy(alpha = 0.22f * energy),
                 1.00f to Color.Transparent
             )
         )
         drawLine(
-            brush = bottomGlowBrush,
-            start = Offset(0f, h * 0.72f),
-            end = Offset(w, h * 0.72f),
-            strokeWidth = (18f + 16f * energy).dp.toPx(),
+            brush = glowBrush,
+            start = Offset(0f, h * 0.70f),
+            end = Offset(w, h * 0.70f),
+            strokeWidth = (16f + 14f * energy).dp.toPx(),
             cap = StrokeCap.Round
         )
 
-        val steps = 72
+        val steps = 36
+        val currentPhase = phase
+
         lineColors.forEachIndexed { idx, color ->
-            val path = Path()
-            val freq1 = 2.0f + idx * 0.42f
-            val freq2 = 3.5f + idx * 0.35f
-            val phaseShift = idx * 1.15f
-            val speedFactor = if (idx % 2 == 0) 1f else -1.18f
-            val ampScale = 1f - idx * 0.11f
+            val path = recycledPaths[idx]
+            path.rewind()
+
+            val freq = 2.2f + idx * 0.6f
+            val phaseShift = idx * 1.3f
+            val direction = if (idx % 2 == 0) 1f else -1f
+            val ampScale = 1f - idx * 0.12f
 
             for (i in 0..steps) {
                 val u = i.toFloat() / steps.toFloat()
                 val x = u * w
-                // Smooth taper to 0 at edges so there are zero hard or square cutoffs
-                val envelope = sin(PI * u).toFloat().coerceAtLeast(0f).pow(1.45f)
-                val wave1 = sin((u * 2f * PI.toFloat() * freq1) + phase * speedFactor + phaseShift)
-                val wave2 = sin((u * 2f * PI.toFloat() * freq2) - phase * (speedFactor * 0.7f) + phaseShift * 0.6f)
-                val yOffset = (wave1 * 0.68f + wave2 * 0.32f) * maxAmp * ampScale * envelope
-                val y = midY + yOffset
+                // Ultra-fast zero-alloc parabolic taper: 0 at edges, smooth peak at center
+                val envelope = 4f * u * (1f - u)
+                val shape = (envelope * envelope).coerceIn(0f, 1f)
+                val wave = kotlin.math.sin((u * 2f * Math.PI.toFloat() * freq) + (currentPhase * direction) + phaseShift)
+                val y = midY + (wave * maxAmp * ampScale * shape)
+
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
 
             // Outer soft RGB bloom
             drawPath(
                 path = path,
-                color = color.copy(alpha = 0.28f),
+                color = color.copy(alpha = 0.30f),
                 style = Stroke(
-                    width = (6.5f + energy * 3.5f).dp.toPx(),
+                    width = (6.0f + energy * 3.0f).dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )
             )
-            // Crisp bright inner core wave line
+            // Crisp bright inner core line
             drawPath(
                 path = path,
-                color = color.copy(alpha = 0.92f),
+                color = color.copy(alpha = 0.94f),
                 style = Stroke(
-                    width = (2.1f + (if (idx == 0) 0.7f else 0f)).dp.toPx(),
+                    width = (2.2f + (if (idx == 0) 0.6f else 0f)).dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )

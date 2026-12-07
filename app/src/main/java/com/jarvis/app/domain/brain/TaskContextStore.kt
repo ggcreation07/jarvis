@@ -167,7 +167,9 @@ object TaskFollowUpClassifier {
         "pudhil step kara", "chalu rakho", "chalu kara", "continue karo", "resume karo",
         "aage ka step karo", "next step", "next step please", "do next step", "continue task",
         "resume task", "go ahead", "keep going", "proceed with task",
+        "guide do", "guide dena", "guide karo", "guide kara", "guidance do", "agla guide",
         "आगे बढ़ो", "अगला स्टेप करो", "अगला स्टेप कर", "नेक्स्ट स्टेप करो", "जारी रखो", "कंटिन्यू करो",
+        "गाइड दो", "गाइड देना", "गाइड करा",
         "पुढे जा", "पुढील स्टेप कर", "पुढील स्टेप करा", "पुढचा स्टेप कर", "पुढचा स्टेप करा", "चालू ठेवा", "कंटिन्यू करा"
     )
 

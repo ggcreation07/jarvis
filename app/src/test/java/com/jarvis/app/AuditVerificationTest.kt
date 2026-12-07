@@ -658,7 +658,9 @@ class AuditVerificationTest {
         assertFalse("Default BrainConfig must use fastest-wins mode without synthesis delay", defaultCfg.multiAiCombineResponsesEnabled)
 
         val slowLock = Object()
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
         val fastServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        fastServer.executor = pool
         val fastPort: Int
         fastServer.createContext("/") { exchange ->
             val path = exchange.requestURI.path
@@ -678,11 +680,14 @@ class AuditVerificationTest {
                         "data: ${JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Slow OpenRouter reply."))))}\n\ndata: [DONE]\n"
                     )
                 }
-                path == "/groq/chat" -> Triple(
-                    200,
-                    "text/event-stream",
-                    "data: ${JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Instant fast Groq answer."))))}\n\ndata: [DONE]\n"
-                )
+                path == "/groq/chat" -> {
+                    synchronized(slowLock) { slowLock.wait(250L) }
+                    Triple(
+                        200,
+                        "text/event-stream",
+                        "data: ${JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Instant fast Groq answer."))))}\n\ndata: [DONE]\n"
+                    )
+                }
                 else -> Triple(404, "application/json", """{"error":{"message":"Unhandled $path ($model)"}}""")
             }
             val bytes = payload.toByteArray(Charsets.UTF_8)
@@ -770,6 +775,7 @@ class AuditVerificationTest {
         } finally {
             synchronized(slowLock) { slowLock.notifyAll() }
             fastServer.stop(0)
+            pool.shutdownNow()
         }
     }
 

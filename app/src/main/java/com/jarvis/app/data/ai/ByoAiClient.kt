@@ -10,6 +10,7 @@ import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import io.ktor.client.request.post
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -277,6 +278,13 @@ class ByoAiClient(
         quotaUsage.clear()
     }
 
+    fun setProviderCooldown(providerId: String, untilMs: Long) {
+        val pid = providerId.trim().lowercase(Locale.ROOT)
+        if (pid.isNotBlank()) {
+            providerCooldowns[pid] = untilMs
+        }
+    }
+
     fun recordModelResult(
         providerId: String,
         model: String,
@@ -311,15 +319,23 @@ class ByoAiClient(
                 )
             }
             KeyCheckStatus.QUOTA_EXCEEDED -> {
-                val accountExhausted = statusCode == 402 ||
+                val isExplicitSpendingOrCreditExhaustion = lowerBody.contains("spending limit") ||
+                    lowerBody.contains("monthly limit") ||
                     lowerBody.contains("credit balance") ||
                     lowerBody.contains("insufficient_quota") ||
                     lowerBody.contains("exceeded your current quota") ||
-                    lowerBody.contains("spending limit") ||
-                    lowerBody.contains("monthly limit") ||
-                    lowerBody.contains("billing") ||
+                    statusCode == 402
+
+                val isModelRateLimit = lowerBody.contains("tpm") ||
+                    lowerBody.contains("rpm") ||
+                    lowerBody.contains("tokens per minute") ||
+                    lowerBody.contains("requests per minute") ||
+                    lowerBody.contains("rate limit reached for model")
+
+                val accountExhausted = isExplicitSpendingOrCreditExhaustion || (!isModelRateLimit && (
                     lowerBody.contains("credits") ||
                     lowerBody.contains("exhausted")
+                ))
                 val until = now + 15 * 60_000L
                 modelCooldowns[mKey] = until
                 if (accountExhausted) {
@@ -671,6 +687,14 @@ class ByoAiClient(
     private fun isCompatibleChatModelId(providerId: String, modelId: String): Boolean {
         val lower = modelId.lowercase()
         if (NON_CHAT_ID_MARKERS.any { lower.contains(it) }) return false
+        if (providerId == "groq") {
+            if (lower.contains("gpt-oss") ||
+                lower.startsWith("whisper-") ||
+                lower.startsWith("distil-whisper")
+            ) {
+                return false
+            }
+        }
         if (providerId == "gemini") {
             if (lower == "aqa" || lower.endsWith("/aqa")) return false
             if (lower.contains("robotics") || lower.contains("computer-use")) return false
@@ -1089,15 +1113,23 @@ class ByoAiClient(
             statusCode == 401 -> KeyCheckStatus.INVALID_KEY
             statusCode == 402 -> KeyCheckStatus.QUOTA_EXCEEDED
             statusCode == 429 -> {
-                if (bodyText.contains("insufficient_quota") ||
-                    bodyText.contains("exceeded your current quota") ||
-                    bodyText.contains("credit balance") ||
-                    bodyText.contains("spending limit") ||
+                val isExplicitSpendingOrCreditExhaustion = bodyText.contains("spending limit") ||
                     bodyText.contains("monthly limit") ||
+                    bodyText.contains("credit balance") ||
+                    bodyText.contains("insufficient_quota") ||
+                    bodyText.contains("exceeded your current quota")
+
+                val isModelRateLimit = bodyText.contains("tpm") ||
+                    bodyText.contains("rpm") ||
+                    bodyText.contains("tokens per minute") ||
+                    bodyText.contains("requests per minute") ||
+                    bodyText.contains("rate limit reached for model") ||
+                    bodyText.contains("rate_limit_exceeded")
+
+                if (isExplicitSpendingOrCreditExhaustion || (!isModelRateLimit && (
                     bodyText.contains("credits") ||
-                    bodyText.contains("exhausted") ||
-                    bodyText.contains("billing")
-                ) {
+                    bodyText.contains("exhausted")
+                ))) {
                     KeyCheckStatus.QUOTA_EXCEEDED
                 } else {
                     KeyCheckStatus.RATE_LIMITED

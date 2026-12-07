@@ -1,6 +1,7 @@
 package com.jarvis.app.ui.sheets
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -124,6 +125,21 @@ fun SettingsSheet(
 
     val locationPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) viewModel.refreshTelemetryAndWeather()
+    }
+
+    val assistantRoleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val granted = result.resultCode == Activity.RESULT_OK || isDefaultAssistantHeld(context)
+        if (granted) {
+            viewModel.showBanner("JARVIS is now set as your Default Assistant.")
+        } else {
+            val outcome = viewModel.openDefaultAssistantSettings(context)
+            viewModel.showBanner(
+                if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
+                else outcome.summary
+            )
+        }
     }
 
     BackHandler(onBack = onClose)
@@ -561,11 +577,22 @@ fun SettingsSheet(
                             ) {
                                 Button(
                                     onClick = {
-                                        val outcome = viewModel.openDefaultAssistantSettings(context)
-                                        viewModel.showBanner(
-                                            if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
-                                            else outcome.summary
-                                        )
+                                        var launchedRolePopup = false
+                                        val intent = viewModel.createAssistantRoleRequestIntent()
+                                        if (intent != null) {
+                                            launchedRolePopup = runCatching {
+                                                assistantRoleLauncher.launch(intent)
+                                                viewModel.showBanner("Select JARVIS as your default assistant.")
+                                                true
+                                            }.getOrDefault(false)
+                                        }
+                                        if (!launchedRolePopup) {
+                                            val outcome = viewModel.openDefaultAssistantSettings(context)
+                                            viewModel.showBanner(
+                                                if (outcome.ok) "Opening Default Assistant settings... Select JARVIS."
+                                                else outcome.summary
+                                            )
+                                        }
                                     },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = hud.accent,

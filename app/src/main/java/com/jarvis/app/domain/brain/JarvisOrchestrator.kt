@@ -1136,9 +1136,9 @@ class JarvisOrchestrator(
                 send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
                 return@channelFlow
             }
-            val msg = "This request requires an AI provider, and no healthy AI model is available right now (rate-limited models are skipped automatically). " +
-                "Local phone controls (volume, flashlight, apps, navigation, screen reading, and Settings) work offline without any API key, " +
-                "or you can add/refresh API keys in Settings -> API Keys."
+            val msg = "This request requires an AI provider, and no healthy AI model is available right now. " +
+                "All device controls (Bluetooth, Flashlight, Wi-Fi, Hotspot, Apps, Calls, Volume, Alarms) work offline without any API key. " +
+                "To ask AI questions, add an API key in Settings -> API Keys."
             repository.upsertTaskRecord(TaskRecordItem(taskId, safeObjective, "suspended", agentId, 0, msg.take(160)))
             send(TurnProgressEvent.Finished(msg, agentId, emptyList(), isError = true))
             return@channelFlow
@@ -1362,7 +1362,11 @@ class JarvisOrchestrator(
                     }
                 }
                 else -> {
-                    listOfNotNull(resolveAutoModelForProvider(pid, preferredModel, emptyList()))
+                    if (preferredModel.isNotBlank()) {
+                        listOfNotNull(runCatching { byoAiClient.validateModelForProvider(pid, preferredModel) }.getOrNull())
+                    } else {
+                        emptyList()
+                    }
                 }
             }
 
@@ -1509,19 +1513,10 @@ class JarvisOrchestrator(
                 byoAiClient.validateModelForProvider(providerId, fastPick.id)
             }.getOrNull() ?: fastPick.id
         }
-        val fallback = when (providerId) {
-            "groq" -> "llama-3.3-70b-versatile"
-            "gemini" -> "gemini-2.5-flash"
-            "openai" -> "gpt-4o-mini"
-            "openrouter" -> "google/gemini-2.5-flash"
-            "mistral" -> "mistral-small-latest"
-            "xai" -> "grok-3-mini"
-            "anthropic" -> "claude-3-5-haiku-latest"
-            "nvidia" -> "meta/llama-3.3-70b-instruct"
-            else -> ""
+        if (preferredModel.isNotBlank()) {
+            return runCatching { byoAiClient.validateModelForProvider(providerId, preferredModel) }.getOrNull()
         }
-        if (fallback.isBlank()) return null
-        return runCatching { byoAiClient.validateModelForProvider(providerId, fallback) }.getOrNull()
+        return null
     }
 
     private suspend fun runSingleCandidateOrFail(

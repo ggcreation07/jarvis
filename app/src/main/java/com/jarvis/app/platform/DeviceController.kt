@@ -539,6 +539,28 @@ class DeviceController(private val context: Context) {
         return ActionOutcome(false, failureMessage)
     }
 
+    fun openHotspotSettings(enableHint: Boolean? = null): ActionOutcome {
+        val candidates = listOf(
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent("android.settings.TETHER_SETTINGS"),
+            Intent("android.settings.WIFI_AP_SETTINGS"),
+            Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.TetherSettings")),
+            Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.wifi.tether.WifiTetherSettings")),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        val successMsg = when (enableHint) {
+            true -> "Opened Hotspot settings to turn on Mobile Hotspot."
+            false -> "Opened Hotspot settings to turn off Mobile Hotspot."
+            else -> "Opened Hotspot settings."
+        }
+        return launchSettingsCandidates(
+            candidates = candidates,
+            hostContext = null,
+            successMessage = successMsg,
+            failureMessage = "Couldn't open Hotspot settings."
+        )
+    }
+
     fun setBluetoothEnabled(enable: Boolean): ActionOutcome {
         val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = bm?.adapter ?: BluetoothAdapter.getDefaultAdapter()

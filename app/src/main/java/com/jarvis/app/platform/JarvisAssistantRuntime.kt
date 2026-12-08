@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1517,11 +1518,13 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         return runtimeScope.launch {
             val cachedMap = configStore.loadAllProviderModelsCache()
             if (cachedMap.isEmpty()) return@launch
-            val current = _providerModels.value.toMutableMap()
+            val toLoad = mutableMapOf<String, ProviderModelsUiState>()
+            val toClear = mutableSetOf<String>()
             cachedMap.forEach { (providerId, cached) ->
-                val existing = current[providerId]
-                if (existing == null || (!existing.isLoading && existing.source == ModelListSource.NONE)) {
-                    current[providerId] = ProviderModelsUiState(
+                val secretKey = secretKeyForProvider(providerId)
+                val hasSecret = secretKey.isNotBlank() && secretStore.getSecret(secretKey).isNotBlank()
+                if (hasSecret) {
+                    toLoad[providerId] = ProviderModelsUiState(
                         providerId = providerId,
                         models = cached.models,
                         source = ModelListSource.CACHED,
@@ -1529,9 +1532,27 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                         error = null,
                         lastFetchedAtMs = cached.fetchedAtMs
                     )
+                } else {
+                    toClear.add(providerId)
+                    configStore.saveProviderModelsCache(providerId, emptyList(), 0L)
                 }
             }
-            _providerModels.value = current
+            _providerModels.update { latest ->
+                val next = latest.toMutableMap()
+                toClear.forEach { pid ->
+                    val existing = next[pid]
+                    if (existing != null && existing.models.isNotEmpty() && !existing.isLoading) {
+                        next.remove(pid)
+                    }
+                }
+                toLoad.forEach { (pid, loadedState) ->
+                    val existing = next[pid]
+                    if (existing == null || (!existing.isLoading && existing.source == ModelListSource.NONE && existing.error == null)) {
+                        next[pid] = loadedState
+                    }
+                }
+                next
+            }
         }
     }
 
@@ -1541,11 +1562,29 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
         }
         pendingModelFetches[providerId]?.cancel()
         val job = runtimeScope.launch {
+            val secretKeyName = secretKeyForProvider(providerId)
+            val apiKey = if (secretKeyName.isNotBlank()) secretStore.getSecret(secretKeyName) else ""
+            if (apiKey.isBlank()) {
+                configStore.saveProviderModelsCache(providerId, emptyList(), 0L)
+                _providerModels.update { latest ->
+                    latest + (
+                        providerId to ProviderModelsUiState(
+                            providerId = providerId,
+                            models = emptyList(),
+                            source = ModelListSource.NONE,
+                            isLoading = false,
+                            error = "No API key saved for $providerId. Add one below to fetch models."
+                        )
+                        )
+                }
+                return@launch
+            }
+
             val cachedFallback = configStore.loadProviderModelsCache(providerId)
             val current = _providerModels.value[providerId]
             val baseline = when {
                 current != null && current.models.isNotEmpty() -> current
-                cachedFallback != null -> ProviderModelsUiState(
+                cachedFallback != null && cachedFallback.models.isNotEmpty() -> ProviderModelsUiState(
                     providerId = providerId,
                     models = cachedFallback.models,
                     source = ModelListSource.CACHED,
@@ -1553,21 +1592,8 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 )
                 else -> ProviderModelsUiState(providerId = providerId)
             }
-            _providerModels.value = _providerModels.value + (
-                providerId to baseline.copy(isLoading = true, error = null)
-                )
-
-            val secretKeyName = secretKeyForProvider(providerId)
-            val apiKey = if (secretKeyName.isNotBlank()) secretStore.getSecret(secretKeyName) else ""
-            if (apiKey.isBlank()) {
-                _providerModels.value = _providerModels.value + (
-                    providerId to baseline.copy(
-                        source = if (baseline.models.isNotEmpty()) baseline.source else ModelListSource.NONE,
-                        isLoading = false,
-                        error = "No API key saved for $providerId. Add one below to fetch models."
-                    )
-                    )
-                return@launch
+            _providerModels.update { latest ->
+                latest + (providerId to baseline.copy(isLoading = true, error = null))
             }
 
             val activeClient = byoAiClientOverride ?: byoAiClient
@@ -1575,20 +1601,22 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 is FetchModelsResult.Success -> {
                     val now = System.currentTimeMillis()
                     configStore.saveProviderModelsCache(providerId, res.models, now)
-                    _providerModels.value = _providerModels.value + (
-                        providerId to ProviderModelsUiState(
-                            providerId = providerId,
-                            models = res.models,
-                            source = ModelListSource.LIVE,
-                            isLoading = false,
-                            error = if (res.models.isEmpty()) {
-                                "No compatible text chat models were returned by $providerId."
-                            } else {
-                                null
-                            },
-                            lastFetchedAtMs = now
-                        )
-                        )
+                    _providerModels.update { latest ->
+                        latest + (
+                            providerId to ProviderModelsUiState(
+                                providerId = providerId,
+                                models = res.models,
+                                source = ModelListSource.LIVE,
+                                isLoading = false,
+                                error = if (res.models.isEmpty()) {
+                                    "No compatible text chat models were returned by $providerId."
+                                } else {
+                                    null
+                                },
+                                lastFetchedAtMs = now
+                            )
+                            )
+                    }
                 }
                 is FetchModelsResult.Failure -> {
                     val preservedSource = if (baseline.models.isNotEmpty()) {
@@ -1596,13 +1624,15 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                     } else {
                         ModelListSource.NONE
                     }
-                    _providerModels.value = _providerModels.value + (
-                        providerId to baseline.copy(
-                            source = preservedSource,
-                            isLoading = false,
-                            error = res.errorMessage
-                        )
-                        )
+                    _providerModels.update { latest ->
+                        latest + (
+                            providerId to baseline.copy(
+                                source = preservedSource,
+                                isLoading = false,
+                                error = res.errorMessage
+                            )
+                            )
+                    }
                 }
             }
         }
@@ -1799,6 +1829,19 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
             if (trimmed.isEmpty()) {
                 secretStore.setKeyStatus(secretKeyName, KeyCheckStatus.EMPTY)
                 _keyStatuses.value = _keyStatuses.value + (secretKeyName to KeyCheckStatus.EMPTY)
+                _providerModels.update { latest -> latest - providerId }
+                configStore.saveProviderModelsCache(providerId, emptyList(), 0L)
+                configStore.updateBrainConfig { cur ->
+                    val nextMulti = cur.multiAiSelectedModels.toMutableMap().apply { remove(providerId) }
+                    val nextProvModels = cur.providerModels.toMutableMap().apply { remove(providerId) }
+                    val wasActiveProvider = cur.activeProvider == providerId
+                    cur.copy(
+                        activeProvider = if (wasActiveProvider) "auto" else cur.activeProvider,
+                        activeModel = if (wasActiveProvider) "gemini-3.8-flash" else cur.activeModel,
+                        multiAiSelectedModels = nextMulti,
+                        providerModels = nextProvModels
+                    )
+                }
                 if (secretKeyName == SecureSecretStore.KEY_ELEVENLABS) {
                     voiceController.hasElevenLabsKeyHint = false
                 }
@@ -1828,7 +1871,9 @@ class JarvisAssistantRuntime private constructor(appContext: Context) {
                 else -> "Saved $label API key."
             }
             if (providerId in BYO_LLM_PROVIDER_IDS &&
-                (verdict == KeyCheckStatus.WORKING || verdict == KeyCheckStatus.GENERATION_UNAVAILABLE)
+                (verdict == KeyCheckStatus.WORKING ||
+                    verdict == KeyCheckStatus.GENERATION_UNAVAILABLE ||
+                    verdict == KeyCheckStatus.RATE_LIMITED)
             ) {
                 refreshModelsForProvider(providerId)
             }

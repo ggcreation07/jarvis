@@ -30,6 +30,7 @@ import com.jarvis.app.domain.brain.TurnProgressEvent
 import com.jarvis.app.domain.brain.VoiceAcousticMetrics
 import com.jarvis.app.domain.brain.VoiceEmotionAnalyzer
 import com.jarvis.app.domain.model.BrainConfig
+import com.jarvis.app.domain.model.PROVIDER_CATALOG
 import com.jarvis.app.domain.model.ScreenConfig
 import com.jarvis.app.platform.DeviceController
 import com.jarvis.app.platform.DeviceTelemetry
@@ -932,5 +933,227 @@ class AuditVerificationTest {
         val optedIn = configStore.getBrainConfigOnce()
         assertTrue("Manual user opt-in to unify responses must persist", optedIn.multiAiCombineResponsesEnabled)
         configStore.updateBrainConfig { it.copy(multiAiCombineResponsesEnabled = false) }
+    }
+
+    @Test
+    fun `offline device controls for bluetooth torch wifi hotspot execute without api key`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = JarvisDatabase.getInstance(app)
+        val repo = JarvisRepository(db.jarvisDao())
+        val configStore = ConfigStore(app)
+        val deviceController = DeviceController(app)
+        val toolExecutor = ToolExecutor(
+            repository = repo,
+            configStore = configStore,
+            httpTools = JarvisHttpTools(),
+            telemetry = DeviceTelemetry(app),
+            deviceController = deviceController,
+            firebaseAiService = FirebaseAiService(),
+            remotePcClient = RemotePcClient(app),
+            tvControlClient = TvControlClient()
+        )
+        val localEngine = com.jarvis.app.domain.brain.LocalDeviceCommandEngine(toolExecutor)
+
+        // Flashlight / Tourch
+        listOf(
+            "torch on",
+            "tourch on",
+            "tourch",
+            "torch jalao",
+            "torch light on",
+            "tourch light",
+            "फ्लैशलाइट चालू करो"
+        ).forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("flashlight_on", match?.args?.get("action"))
+        }
+        listOf(
+            "torch off",
+            "tourch off",
+            "torch bujhao",
+            "tourch band karo",
+            "torch light off",
+            "फ्लैशलाइट बंद करो"
+        ).forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("flashlight_off", match?.args?.get("action"))
+        }
+
+        // Bluetooth
+        listOf("bluetooth on", "bluetooth chalu karo", "turn on bluetooth", "ब्लूटूथ चालू करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("bluetooth_on", match?.args?.get("action"))
+        }
+        listOf("bluetooth off", "bluetooth band karo", "turn off bluetooth", "ब्लूटूथ बंद करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("bluetooth_off", match?.args?.get("action"))
+        }
+        listOf("open bluetooth", "bluetooth kholo", "bluetooth settings").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("bluetooth_settings", match?.args?.get("action"))
+        }
+
+        // Wi-Fi
+        listOf("wifi on", "wi-fi on", "wifi chalu karo", "turn on wifi", "वाईफाई चालू करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("wifi_on", match?.args?.get("action"))
+        }
+        listOf("wifi off", "wi-fi off", "wifi band karo", "turn off wifi", "वाईफाई बंद करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("wifi_off", match?.args?.get("action"))
+        }
+        listOf("open wifi", "wifi kholo", "wifi settings").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("wifi_settings", match?.args?.get("action"))
+        }
+
+        // Hotspot
+        listOf("hotspot on", "turn on hotspot", "hotspot chalu karo", "mobile hotspot on", "हॉटस्पॉट चालू करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("hotspot_on", match?.args?.get("action"))
+        }
+        listOf("hotspot off", "turn off hotspot", "hotspot band karo", "mobile hotspot off", "हॉटस्पॉट बंद करो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("hotspot_off", match?.args?.get("action"))
+        }
+        listOf("hotspot settings", "open hotspot", "hotspot kholo", "हॉटस्पॉट सेटिंग्स खोलो").forEach { phrase ->
+            val match = DirectCommandMatcher.match(phrase) as? DirectActionMatch.ToolCall
+            assertNotNull("Expected match for '$phrase'", match)
+            assertEquals("device_control", match?.toolName)
+            assertEquals("hotspot_settings", match?.args?.get("action"))
+        }
+
+        // DND, Airplane mode, Mobile data settings, Timers/Alarms
+        val dndOn = DirectCommandMatcher.match("dnd chalu karo") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", dndOn?.toolName)
+        assertEquals("dnd_on", dndOn?.args?.get("action"))
+
+        val dndOff = DirectCommandMatcher.match("dnd off") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", dndOff?.toolName)
+        assertEquals("dnd_off", dndOff?.args?.get("action"))
+
+        val airplane = DirectCommandMatcher.match("airplane mode") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", airplane?.toolName)
+        assertEquals("airplane_mode_settings", airplane?.args?.get("action"))
+
+        val mobileDataSettings = DirectCommandMatcher.match("mobile data settings") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", mobileDataSettings?.toolName)
+        assertEquals("mobile_data_settings", mobileDataSettings?.args?.get("action"))
+
+        val timerMatch = DirectCommandMatcher.match("5 min ka timer lagao") as? DirectActionMatch.ToolCall
+        assertEquals("set_timer", timerMatch?.toolName)
+        assertEquals("300", timerMatch?.args?.get("seconds"))
+
+        val showTimers = DirectCommandMatcher.match("show timers") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", showTimers?.toolName)
+        assertEquals("show_timers", showTimers?.args?.get("action"))
+
+        val showAlarms = DirectCommandMatcher.match("show alarms") as? DirectActionMatch.ToolCall
+        assertEquals("device_control", showAlarms?.toolName)
+        assertEquals("show_alarms", showAlarms?.args?.get("action"))
+
+        // Execute local execution without API keys
+        val hotspotRes = localEngine.execute("Jarvis, hotspot chalu karo") {}
+        assertTrue("Hotspot command should be handled locally without API key", hotspotRes.handled)
+        assertTrue("Hotspot should succeed or open settings", hotspotRes.ok)
+        assertTrue("Hotspot summary should describe action", hotspotRes.summary.contains("Hotspot", ignoreCase = true))
+
+        val tourchRes = localEngine.execute("Jarvis, tourch light on") {}
+        assertTrue("Tourch command should be handled locally without API key", tourchRes.handled)
+
+        val airplaneRes = localEngine.execute("Jarvis, airplane mode") {}
+        assertTrue("Airplane mode command should be handled locally without API key", airplaneRes.handled)
+    }
+
+    @Test
+    fun `byo models are never preset and only fetched from network when api key is added`(): Unit = runBlocking {
+        // Catalog must never contain preset models for any BYO provider
+        PROVIDER_CATALOG
+            .filter { it.requiresKey }
+            .forEach { provider ->
+                assertTrue(
+                    "BYO provider '${provider.id}' must not have preset models: ${provider.models}",
+                    provider.models.isEmpty()
+                )
+                assertEquals(
+                    "BYO provider '${provider.id}' must not have preset defaultModel",
+                    "",
+                    provider.defaultModel
+                )
+            }
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val configStore = ConfigStore(app)
+        val secretStore = SecureSecretStore(app)
+        val runtime = JarvisAssistantRuntime.getInstance(app)
+
+        fun awaitJob(job: kotlinx.coroutines.Job, label: String) {
+            var step = 0
+            while (!job.isCompleted && step < 400) {
+                ShadowLooper.runUiThreadTasks()
+                java.util.concurrent.locks.LockSupport.parkNanos(15_000_000L)
+                step++
+            }
+            ShadowLooper.runUiThreadTasks()
+            assertTrue("Timed out waiting for job '$label' (groq=${runtime.providerModels.value["groq"]})", job.isCompleted)
+        }
+
+        // Ensure no keys set
+        secretStore.setSecret(SecureSecretStore.KEY_GROQ, "")
+        configStore.saveProviderModelsCache("groq", emptyList(), 0L)
+
+        // Attempting to refresh without API key should not populate fake models
+        val refreshJob = runtime.refreshModelsForProvider("groq")
+        awaitJob(refreshJob, "refresh_without_key")
+        val groqState = runtime.providerModels.value["groq"]
+        assertNotNull(groqState)
+        assertTrue("Models list must be empty without an API key", groqState?.models.isNullOrEmpty())
+        assertTrue("Must show error prompting for API key", groqState?.error?.contains("No API key saved") == true)
+
+        // When removing a key that was activeProvider, activeProvider resets to auto and models/cache are wiped
+        runtime.selectProvider("groq")
+        var waitStep = 0
+        while (runtime.brainConfig.value.activeProvider != "groq" && waitStep < 200) {
+            ShadowLooper.runUiThreadTasks()
+            java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L)
+            waitStep++
+        }
+        assertEquals("groq", runtime.brainConfig.value.activeProvider)
+
+        configStore.saveProviderModelsCache(
+            "groq",
+            listOf(DynamicModelInfo(id = "test-model", providerId = "groq")),
+            System.currentTimeMillis()
+        )
+        val removeJob = runtime.saveAndVerifyApiKey(SecureSecretStore.KEY_GROQ, "groq", "")
+        awaitJob(removeJob, "remove_key")
+        assertNull("Provider models state must be cleared when key is removed", runtime.providerModels.value["groq"])
+        val cachedAfterRemove = configStore.loadProviderModelsCache("groq")
+        assertTrue("Cache must be emptied when key is removed", cachedAfterRemove?.models.isNullOrEmpty())
+        assertEquals(
+            "Removing active BYO provider key must reset activeProvider back to auto",
+            "auto",
+            configStore.getBrainConfigOnce().activeProvider
+        )
     }
 }

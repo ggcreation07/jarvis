@@ -92,20 +92,20 @@ object DirectCommandMatcher {
             return DirectActionMatch.ToolCall("get_day", emptyMap())
         }
 
-        // Flashlight (English, Hinglish, Hindi, Marathi)
-        if (Regex("^(turn |switch )?on (the )?(flashlight|torch)$").matches(lower) ||
-            Regex("^(?:flashlight|torch) (?:on|chalu|start|jalao)(?: (?:karo|kar|do))?$").matches(lower) ||
-            Regex("^(?:chalu|on|jalao) (?:karo )?(?:the )?(?:flashlight|torch)$").matches(lower) ||
+        // Flashlight / Torch (English, Hinglish, Hindi, Marathi - works offline without API key)
+        if (Regex("^(?:turn |switch )?(?:on|enable|jalao|chalu) (?:the )?(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch)$").matches(lower) ||
+            Regex("^(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch)(?: (?:on|chalu|start|jalao|enable))?(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:chalu|on|jalao) (?:karo )?(?:the )?(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch)$").matches(lower) ||
             Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
-            Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:जलाओ|जला दो)$").matches(cleaned)
+            Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:जलाओ|जला दो|चालू)$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "flashlight_on"))
         }
-        if (Regex("^(turn |switch )?off (the )?(flashlight|torch)$").matches(lower) ||
-            Regex("^(?:flashlight|torch) (?:off|band|bujhao)(?: (?:karo|kar|do))?$").matches(lower) ||
-            Regex("^(?:band|off|bujhao) (?:karo )?(?:the )?(?:flashlight|torch)$").matches(lower) ||
+        if (Regex("^(?:turn |switch )?(?:off|disable|bujhao|band) (?:the )?(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch)$").matches(lower) ||
+            Regex("^(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch) (?:off|band|bujhao|disable|stop)(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:band|off|bujhao|disable) (?:karo )?(?:the )?(?:mobile |camera |phone )?(?:flashlight|torch ?light|tourch ?light|torch|tourch)$").matches(lower) ||
             Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
-            Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:बुझाओ|बुझा दो)$").matches(cleaned)
+            Regex("^(?:फ्लैशलाइट|फ्लॅशलाइट|टॉर्च) (?:बुझाओ|बुझा दो|बंद)$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "flashlight_off"))
         }
@@ -137,47 +137,82 @@ object DirectCommandMatcher {
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "unmute"))
         }
-        if (Regex("^(turn |switch )?on (do not disturb|dnd)$").matches(lower)) {
+        if (Regex("^(?:turn |switch )?(?:on|enable|chalu) (?:do not disturb|dnd)$").matches(lower) ||
+            Regex("^(?:do not disturb|dnd) (?:on|enable|chalu)(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:डीएनडी|डू नॉट डिस्टर्ब) (?:ऑन|चालू) (?:करो|कर|करें|करा)$").matches(cleaned)
+        ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "dnd_on"))
         }
-        if (Regex("^(turn |switch )?off (do not disturb|dnd)$").matches(lower)) {
+        if (Regex("^(?:turn |switch )?(?:off|disable|band) (?:do not disturb|dnd)$").matches(lower) ||
+            Regex("^(?:do not disturb|dnd) (?:off|disable|band)(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:डीएनडी|डू नॉट डिस्टर्ब) (?:ऑफ|बंद) (?:करो|कर|करें|करा)$").matches(cleaned)
+        ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "dnd_off"))
         }
 
-        // Bluetooth control (English, Hinglish, Hindi, Marathi)
-        if (Regex("^(?:turn |switch )?on (?:the )?bluetooth$").matches(lower) ||
+        // Bluetooth control (English, Hinglish, Hindi, Marathi - works offline without API key)
+        if (Regex("^(?:turn |switch )?(?:on|enable|chalu) (?:the )?bluetooth$").matches(lower) ||
             Regex("^(?:enable )?bluetooth on$").matches(lower) ||
-            Regex("^bluetooth (?:on|chalu|start|chalu karo|on karo|on kar|chalu kar|on do|chalu do)$").matches(lower) ||
+            Regex("^bluetooth(?: (?:on|chalu|start|enable|on karo|on kar|chalu karo|chalu kar|on do|chalu do))?$").matches(lower) ||
             Regex("^(?:on|chalu) (?:karo )?bluetooth$").matches(lower) ||
-            Regex("^ब्लूटूथ (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+            Regex("^ब्लूटूथ (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^ब्लूटूथ चालू$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "bluetooth_on"))
         }
-        if (Regex("^(?:turn |switch )?off (?:the )?bluetooth$").matches(lower) ||
+        if (Regex("^(?:turn |switch )?(?:off|disable|band) (?:the )?bluetooth$").matches(lower) ||
             Regex("^(?:disable )?bluetooth off$").matches(lower) ||
-            Regex("^bluetooth (?:off|band|stop|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
+            Regex("^bluetooth (?:off|band|stop|disable|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
             Regex("^(?:band|off) (?:karo )?bluetooth$").matches(lower) ||
-            Regex("^ब्लूटूथ (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+            Regex("^ब्लूटूथ (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^ब्लूटूथ बंद$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "bluetooth_off"))
         }
 
-        // Wi-Fi control (English, Hinglish, Hindi, Marathi)
-        if (Regex("^(?:turn |switch )?on (?:the )?wi-?fi$").matches(lower) ||
+        // Wi-Fi control (English, Hinglish, Hindi, Marathi - works offline without API key)
+        if (Regex("^(?:turn |switch )?(?:on|enable|chalu) (?:the )?wi-?fi$").matches(lower) ||
             Regex("^(?:enable )?wi-?fi on$").matches(lower) ||
-            Regex("^wi-?fi (?:on|chalu|start|chalu karo|on karo|on kar|chalu kar|on do|chalu do)$").matches(lower) ||
+            Regex("^wi-?fi(?: (?:on|chalu|start|enable|on karo|on kar|chalu karo|chalu kar|on do|chalu do))?$").matches(lower) ||
             Regex("^(?:on|chalu) (?:karo )?wi-?fi$").matches(lower) ||
-            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) चालू$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "wifi_on"))
         }
-        if (Regex("^(?:turn |switch )?off (?:the )?wi-?fi$").matches(lower) ||
+        if (Regex("^(?:turn |switch )?(?:off|disable|band) (?:the )?wi-?fi$").matches(lower) ||
             Regex("^(?:disable )?wi-?fi off$").matches(lower) ||
-            Regex("^wi-?fi (?:off|band|stop|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
+            Regex("^wi-?fi (?:off|band|stop|disable|band karo|off karo|band kar|off kar|band do|off do)$").matches(lower) ||
             Regex("^(?:band|off) (?:karo )?wi-?fi$").matches(lower) ||
-            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned)
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^(?:वाईफाई|वायफाय|वाई-फाई) बंद$").matches(cleaned)
         ) {
             return DirectActionMatch.ToolCall("device_control", mapOf("action" to "wifi_off"))
+        }
+
+        // Mobile Hotspot control (English, Hinglish, Hindi, Marathi - works offline without API key)
+        if (Regex("^(?:turn |switch )?(?:on|enable|chalu) (?:the )?(?:mobile |personal |portable )?hotspot$").matches(lower) ||
+            Regex("^(?:mobile |personal |portable )?hotspot (?:on|chalu|start|enable|jalao)(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:on|chalu|start|enable) (?:karo )?(?:the )?(?:mobile |personal |portable )?hotspot$").matches(lower) ||
+            Regex("^(?:mobile |personal |portable )?hotspot$").matches(lower) ||
+            Regex("^(?:मोबाइल |पर्सनल |पोर्टेबल )?हॉटस्पॉट (?:ऑन|चालू|शुरू|सुरू) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^(?:मोबाइल |पर्सनल |पोर्टेबल )?हॉटस्पॉट चालू$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "hotspot_on"))
+        }
+        if (Regex("^(?:turn |switch )?(?:off|disable|band) (?:the )?(?:mobile |personal |portable )?hotspot$").matches(lower) ||
+            Regex("^(?:mobile |personal |portable )?hotspot (?:off|band|stop|disable|bujhao)(?: (?:karo|kar|do))?$").matches(lower) ||
+            Regex("^(?:band|off|stop|disable) (?:karo )?(?:the )?(?:mobile |personal |portable )?hotspot$").matches(lower) ||
+            Regex("^(?:मोबाइल |पर्सनल |पोर्टेबल )?हॉटस्पॉट (?:ऑफ|बंद) (?:करो|कर|करें|करा|दीजिए|दो)$").matches(cleaned) ||
+            Regex("^(?:मोबाइल |पर्सनल |पोर्टेबल )?हॉटस्पॉट बंद$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "hotspot_off"))
+        }
+        if (Regex("^(?:open |show |go to |navigate to )?(?:the )?(?:mobile |personal |portable )?hotspot(?: settings)?$").matches(lower) ||
+            Regex("^(?:mobile |personal |portable )?hotspot(?: settings)? (?:kholo|open karo|open|dikhao)$").matches(lower) ||
+            Regex("^(?:मोबाइल |पर्सनल |पोर्टेबल )?हॉटस्पॉट(?: (?:सेटिंग्स|सेटिंग्ज))? (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "hotspot_settings"))
         }
 
         // Media transport
@@ -233,16 +268,26 @@ object DirectCommandMatcher {
         matchCallCommand(cleaned, lower)?.let { return it }
         matchCurrentLocationQuery(cleaned, lower)?.let { return it }
 
-        // Quick Timer: "set a 5 minute timer" / "timer 30 seconds"
-        val timerMin = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:min|minute|minutes)\\s*timer$").find(lower)
+        // Quick Timer & Clock views (no API key needed)
+        val timerMin = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:min|mins|minute|minutes)(?: ka)?\\s*timer(?: (?:lagao|set karo|karo|start))?$").find(lower)
         if (timerMin != null) {
             val secs = (timerMin.groupValues[1].toIntOrNull() ?: 1) * 60
             return DirectActionMatch.ToolCall("set_timer", mapOf("seconds" to secs.toString()))
         }
-        val timerSec = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:sec|second|seconds)\\s*timer$").find(lower)
+        val timerSec = Regex("^(?:set )?(?:a )?(\\d+)\\s*(?:sec|secs|second|seconds)(?: ka)?\\s*timer(?: (?:lagao|set karo|karo|start))?$").find(lower)
         if (timerSec != null) {
             val secs = timerSec.groupValues[1].toIntOrNull() ?: 10
             return DirectActionMatch.ToolCall("set_timer", mapOf("seconds" to secs.toString()))
+        }
+        if (Regex("^(?:open |show )?(?:my )?alarms?$").matches(lower) ||
+            Regex("^(?:अलार्म|अलार्म्स) (?:दिखाओ|खोलो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "show_alarms"))
+        }
+        if (Regex("^(?:open |show )?(?:my )?timers?$").matches(lower) ||
+            Regex("^(?:टाइमर|टाइमर्स) (?:दिखाओ|खोलो)$").matches(cleaned)
+        ) {
+            return DirectActionMatch.ToolCall("device_control", mapOf("action" to "show_timers"))
         }
 
         // Notification reading (English, Hinglish, Hindi, Marathi)
@@ -268,13 +313,20 @@ object DirectCommandMatcher {
 
     private fun matchAndroidSettings(cleaned: String, lower: String): DirectActionMatch.ToolCall? {
         val action = when {
-            Regex("^(?:open |show |go to |navigate to )?(?:the )?wi-?fi settings$").matches(lower) ||
-                Regex("^wi-?fi settings (?:kholo|open karo|dikhao)$").matches(lower) ||
-                Regex("^(?:वाईफाई|वायफाय|वाई-फाई) (?:सेटिंग्स|सेटिंग्ज) (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned) -> "wifi_settings"
+            Regex("^(?:open |show |go to |navigate to )?(?:the )?wi-?fi(?: settings)?$").matches(lower) ||
+                Regex("^wi-?fi(?: settings)? (?:kholo|open karo|dikhao)$").matches(lower) ||
+                Regex("^(?:वाईफाई|वायफाय|वाई-फाई)(?: (?:सेटिंग्स|सेटिंग्ज))? (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned) -> "wifi_settings"
 
-            Regex("^(?:open |show |go to |navigate to )?(?:the )?bluetooth settings$").matches(lower) ||
-                Regex("^bluetooth settings (?:kholo|open karo|dikhao)$").matches(lower) ||
-                Regex("^ब्लूटूथ (?:सेटिंग्स|सेटिंग्ज) (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned) -> "bluetooth_settings"
+            Regex("^(?:open |show |go to |navigate to )?(?:the )?bluetooth(?: settings)?$").matches(lower) ||
+                Regex("^bluetooth(?: settings)? (?:kholo|open karo|dikhao)$").matches(lower) ||
+                Regex("^ब्लूटूथ(?: (?:सेटिंग्स|सेटिंग्ज))? (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned) -> "bluetooth_settings"
+
+            Regex("^(?:open |show |go to |navigate to |turn on |turn off |switch on |switch off )?(?:the )?(?:airplane|flight) mode(?: settings)?(?: (?:on|off|chalu|band|kholo|open karo))?$").matches(lower) ||
+                Regex("^(?:एयरप्लेन|फ्लाइट) मोड(?: (?:सेटिंग्स|सेटिंग्ज))?(?: (?:ऑन|ऑफ|चालू|बंद|खोलो))?(?: (?:करो|कर|करा))?$").matches(cleaned) -> "airplane_mode_settings"
+
+            Regex("^(?:open |show |go to |navigate to )?(?:the )?(?:mobile )?(?:data|network|internet) settings$").matches(lower) ||
+                Regex("^(?:mobile data|data|network|internet)(?: settings)? (?:kholo|open karo|dikhao)$").matches(lower) ||
+                Regex("^(?:मोबाइल )?(?:डेटा|नेटवर्क|इंटरनेट)(?: (?:सेटिंग्स|सेटिंग्ज))? (?:खोलो|उघडा|उघड|दिखाओ)$").matches(cleaned) -> "mobile_data_settings"
 
             Regex("^(?:open |show |go to |navigate to )?(?:the )?accessibility settings$").matches(lower) ||
                 Regex("^accessibility settings (?:kholo|open karo|dikhao)$").matches(lower) ||

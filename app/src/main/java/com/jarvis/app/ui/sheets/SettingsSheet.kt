@@ -212,11 +212,22 @@ fun SettingsSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = hud.textSecondary
                             )
+                            val visibleProviders = remember(keyStatuses, brain.activeProvider) {
+                                PROVIDER_CATALOG.filter { p ->
+                                    if (!p.requiresKey) {
+                                        true
+                                    } else {
+                                        val secretKey = secretKeyForUiProvider(p.id)
+                                        val hasSecret = (keyStatuses[secretKey] ?: KeyCheckStatus.EMPTY) != KeyCheckStatus.EMPTY
+                                        hasSecret || brain.activeProvider == p.id
+                                    }
+                                }
+                            }
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                PROVIDER_CATALOG.forEach { p ->
+                                visibleProviders.forEach { p ->
                                     FilterChip(
                                         selected = brain.activeProvider == p.id,
                                         onClick = { viewModel.selectProvider(p.id) },
@@ -227,7 +238,8 @@ fun SettingsSheet(
                                 }
                             }
 
-                            val currentProvider = PROVIDER_CATALOG.firstOrNull { it.id == brain.activeProvider }
+                            val currentProvider = visibleProviders.firstOrNull { it.id == brain.activeProvider }
+                                ?: visibleProviders.firstOrNull()
                                 ?: PROVIDER_CATALOG.first()
 
                             if (currentProvider.id == "auto") {
@@ -376,8 +388,14 @@ fun SettingsSheet(
                                 }
 
                                 if (modelState.models.isEmpty() && !modelState.isLoading) {
+                                    val currentSecretKey = secretKeyForUiProvider(currentProvider.id)
+                                    val hasKey = (keyStatuses[currentSecretKey] ?: KeyCheckStatus.EMPTY) != KeyCheckStatus.EMPTY
                                     Text(
-                                        text = "No models loaded yet. Save a valid API key below and tap Refresh Models.",
+                                        text = if (!hasKey) {
+                                            "No API key saved for ${currentProvider.label.substringBefore(" (")}. Add your API key in the section below to fetch available models from the network."
+                                        } else {
+                                            "No models loaded yet. Save a valid API key below and tap Refresh Models."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = hud.textSecondary,
                                         modifier = Modifier.testTag("models_empty_text")
@@ -1135,21 +1153,19 @@ private fun MultiAiEnsembleSection(
         viewModel.refreshKeyStatuses()
     }
 
-    val configuredByoProviders = remember(keyStatuses, providerModels) {
+    val configuredByoProviders = remember(keyStatuses) {
         PROVIDER_CATALOG.filter { p ->
             if (p.id !in BYO_LLM_PROVIDER_IDS) return@filter false
             val secretKey = secretKeyForUiProvider(p.id)
             val status = keyStatuses[secretKey] ?: KeyCheckStatus.EMPTY
-            val hasSecret = status != KeyCheckStatus.EMPTY
-            val hasModels = providerModels[p.id]?.models?.isNotEmpty() == true
-            hasSecret || hasModels
+            status != KeyCheckStatus.EMPTY
         }
     }
 
     val totalByoModels = configuredByoProviders.sumOf { p ->
         val loaded = providerModels[p.id]?.models?.size ?: 0
         if (brain.multiAiAllModelsEnabled) {
-            if (loaded > 0) loaded.coerceAtMost(8) else 1
+            loaded.coerceAtMost(8)
         } else {
             brain.multiAiSelectedModels[p.id]?.size ?: 0
         }
@@ -1251,6 +1267,30 @@ private fun MultiAiEnsembleSection(
             )
         }
 
+        if (configuredByoProviders.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(hud.surfacePanel)
+                    .border(1.dp, hud.borderSubtle, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+                    .testTag("no_byo_keys_banner"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "No External AI Models Configured",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = hud.textPrimary
+                )
+                Text(
+                    text = "AI models are only fetched dynamically over the network when an API key is added. Built-in Firebase AI is active, and offline controls (Bluetooth, Flashlight, Wi-Fi, Hotspot, Apps, Calls, Volume) work without any API key.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hud.textSecondary
+                )
+            }
+        }
+
         configuredByoProviders.forEach { provider ->
             val state = providerModels[provider.id] ?: ProviderModelsUiState(providerId = provider.id)
             val status = keyStatuses[secretKeyForUiProvider(provider.id)] ?: KeyCheckStatus.NOT_VERIFIED
@@ -1279,7 +1319,8 @@ private fun MultiAiEnsembleSection(
                             color = hud.textPrimary
                         )
                         val countSummary = when {
-                            state.models.isEmpty() -> "Default fallback active · Tap Refresh to list all models"
+                            state.isLoading -> "Fetching available models from network…"
+                            state.models.isEmpty() -> "No models fetched yet · Tap Refresh to fetch from network"
                             brain.multiAiAllModelsEnabled && state.models.size <= 8 ->
                                 "All ${state.models.size} models active together"
                             brain.multiAiAllModelsEnabled ->
